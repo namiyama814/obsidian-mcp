@@ -10,7 +10,7 @@ const config = {
 };
 function fixture() {
   const files = Object.fromEntries(
-    Array.from({ length: 25 }, (_, i) => [
+    Array.from({ length: 45 }, (_, i) => [
       `main/Notes/${i}.md`,
       `# 架空ノート ${i}\r\nUnicode 📝\r\n`,
     ]),
@@ -26,7 +26,7 @@ afterEach(() => {
 it("batches by immutable SHA, verifies exact UTF-8 bytes and reuses only request-local cache", async () => {
   const { fake, repo } = fixture();
   const snapshot = await repo.snapshot();
-  expect((await loadNotes(repo, snapshot, "main", false)).length).toBe(25);
+  expect((await loadNotes(repo, snapshot, "main", false)).length).toBe(45);
   const count = fake.calls.length;
   expect(fake.calls.filter((c) => c.route === "/graphql").length).toBe(2);
   expect(

@@ -741,22 +741,22 @@ it("rejects malformed and encoded block fragments before registration", () => {
   ).toThrow();
 });
 
-it("moves across a 60-note vault within 50 requests while preserving registration and status checks", async () => {
+it("moves across an 800-note vault within 45 requests while preserving registration and status checks", async () => {
   const files: Record<string, string> = {
     "main/Private.md": "# Dummy source\n",
   };
-  for (let i = 0; i < 60; i++)
+  for (let i = 0; i < 800; i++)
     files[`main/Notes/${i}.md`] = `# Fabricated note ${i}\n`;
   const s = setup(files);
   const p = await prepared(s);
   expect(p.ready).toBe(true);
-  expect(fake.calls.length).toBeLessThan(50);
+  expect(fake.calls.length).toBeLessThanOrEqual(45);
   expect(fake.calls.some((c) => c.route === "/graphql")).toBe(true);
   fake.calls.length = 0;
   const result = await apply(s, p);
   expect(result.ok).toBe(true);
   if (!result.ok) throw new Error("Publication failed");
-  expect(fake.calls.length).toBeLessThan(50);
+  expect(fake.calls.length).toBeLessThanOrEqual(45);
   expect(fake.files()["main/Private.md"]).toBeUndefined();
   expect(fake.files()["main/社内共有/Private.md"]).toBeDefined();
   const ledger = registry(String(fake.files()["main/.docs-id-registry.json"]));

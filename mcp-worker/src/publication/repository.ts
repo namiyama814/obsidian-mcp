@@ -271,8 +271,8 @@ export class PublicationRepository {
       selection: string,
     ): Promise<ObjectResult[]> => {
       const results: ObjectResult[] = [];
-      for (let offset = 0; offset < ids.length; offset += 20) {
-        const batch = ids.slice(offset, offset + 20);
+      for (let offset = 0; offset < ids.length; offset += 40) {
+        const batch = ids.slice(offset, offset + 40);
         const variables: Record<string, string> = {
           owner: this.config.owner,
           name: this.config.repo,
@@ -596,8 +596,8 @@ export class PublicationRepository {
     // Small scans use the existing REST API without an extra batching request.
     if (missing.size < 8) return;
     const entries = [...missing.values()];
-    for (let start = 0; start < entries.length; start += 20) {
-      const batch = entries.slice(start, start + 20);
+    for (let start = 0; start < entries.length; start += 40) {
+      const batch = entries.slice(start, start + 40);
       const variables: Record<string, string> = {
         owner: this.config.owner,
         name: this.config.repo,
