@@ -9,9 +9,16 @@
   "observability": {
     "enabled": true,
     "traces": {
-      "enabled": true
+      // Outgoing URLs can contain private paths or signed log credentials.
+      "enabled": false
     }
   },
+  "durable_objects": {
+    "bindings": [{ "name": "PUBLICATION_SYNC", "class_name": "PublicationSyncCoordinator" },
+      { "name": "PUBLICATION_EXECUTOR", "class_name": "PublicationExecutor" }]
+  },
+  "migrations": [{ "tag": "sync-coordinator-v1", "new_sqlite_classes": ["PublicationSyncCoordinator"] },
+    { "tag": "publication-executor-v1", "new_sqlite_classes": ["PublicationExecutor"] }],
   "services": [
     {
       "binding": "AUTH_SERVER",

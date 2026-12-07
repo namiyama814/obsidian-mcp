@@ -5,6 +5,11 @@ export type FailResult = {
   error: string;
   message: string;
   currentSha?: string;
+  requestId?: string;
+  httpStatus?: number;
+  retryAfter?: number;
+  retryable?: boolean;
+  mutationOutcome?: "not_attempted" | "succeeded" | "failed" | "unknown";
 };
 
 export type ToolResult = OkResult<Record<string, unknown>> | FailResult;
@@ -16,7 +21,7 @@ export function ok<T extends Record<string, unknown>>(data: T): OkResult<T> {
 export function fail(
   error: string,
   message: string,
-  extra?: { currentSha?: string },
+  extra?: Omit<FailResult, "ok" | "error" | "message">,
 ): FailResult {
   return {
     ok: false,

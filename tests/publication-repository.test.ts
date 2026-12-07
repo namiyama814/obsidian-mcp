@@ -30,11 +30,11 @@ it("sends authenticated requests with manual redirects and parses JSON / 204", a
   expect(fetcher.mock.calls[0]![1].signal).toBeInstanceOf(AbortSignal);
 });
 it.each([
-  [401, "PERMISSION_DENIED"],
+  [401, "GITHUB_AUTH_FAILED"],
   [403, "PERMISSION_DENIED"],
   [404, "NOT_FOUND"],
   [409, "CONFLICT"],
-  [422, "CONFLICT"],
+  [422, "GITHUB_VALIDATION_FAILED"],
   [429, "GITHUB_RATE_LIMITED"],
   [500, "GITHUB_ERROR"],
 ])("maps HTTP %i", async (status, code) => {
@@ -42,15 +42,10 @@ it.each([
     "fetch",
     vi
       .fn()
-      .mockResolvedValue(
-        new Response("private response", { status: Number(status) }),
-      ),
+      .mockImplementation(async () => new Response("private response", { status: Number(status) })),
   );
   await expect(repo().api("")).rejects.toMatchObject({ code });
-  expect(console.error).toHaveBeenCalledWith("publication_github_http_failed", {
-    operation: "repository.metadata",
-    status,
-  });
+  expect(console.error).toHaveBeenCalledWith("github_request_failed", expect.objectContaining({ operation: "repository.metadata", status }));
 });
 it.each([301, 302, 303, 307, 308])(
   "rejects HTTP %i without following even same-host redirects",
@@ -104,11 +99,10 @@ it("handles network failure without logging raw exceptions, query strings or bod
   ])
     expect(logs).not.toContain(secret);
   expect(console.error).toHaveBeenCalledWith(
-    "publication_github_request_failed",
+    "github_request_failed",
     expect.objectContaining({
       operation: "repository.history",
-      errorName: "TypeError",
-      errorMessage: "GITHUB_UNAVAILABLE",
+      code: "GITHUB_UNAVAILABLE",
       requestDurationMs: expect.any(Number),
     }),
   );
@@ -191,9 +185,9 @@ it("reports Workers subrequest exhaustion distinctly without raw messages", asyn
     code: "VERIFICATION_LIMIT",
   });
   expect(console.error).toHaveBeenCalledWith(
-    "publication_github_request_failed",
+    "github_request_failed",
     expect.objectContaining({
-      errorMessage: "worker_subrequest_limit",
+      code: "VERIFICATION_LIMIT",
       requestCount: 1,
     }),
   );

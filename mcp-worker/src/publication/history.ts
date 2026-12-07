@@ -91,7 +91,18 @@ export async function verifyHistory(
   current: Registry,
 ) {
   const ledgerPath = `${vault}/${REGISTRY}`;
-  for (const commit of await repo.commits(snapshot.head, ledgerPath)) {
+  const ledgerCommits = await repo.commits(snapshot.head, ledgerPath);
+  const sharedCommits = (
+    await repo.commits(snapshot.head, `${vault}/${SHARED}`)
+  ).reverse();
+  await repo.prefetchSnapshots(
+    [...ledgerCommits, ...sharedCommits].map((c) => c.sha),
+  );
+  const snapshots = [snapshot];
+  for (const commit of [...ledgerCommits, ...sharedCommits])
+    snapshots.push(await repo.snapshot(commit.sha));
+  await repo.prefetchHistoryText(snapshots, vault);
+  for (const commit of ledgerCommits) {
     const oldSnapshot = await repo.snapshot(commit.sha);
     if (!oldSnapshot.entries.has(ledgerPath))
       throw new PublicationError(
@@ -105,9 +116,7 @@ export async function verifyHistory(
   }
   const retired = new Set<string>();
   let before: Record<string, string> = {};
-  const commits = (
-    await repo.commits(snapshot.head, `${vault}/${SHARED}`)
-  ).reverse();
+  const commits = sharedCommits;
   for (const commit of commits) {
     const oldSnapshot =
       commit.sha === snapshot.head ? snapshot : await repo.snapshot(commit.sha);

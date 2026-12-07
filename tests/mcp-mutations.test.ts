@@ -18,7 +18,7 @@ it.each(["move_note", "delete_note"])("%s requires read and write scopes and exp
   const [, config, handler] = tool!;
   expect(config.annotations).toMatchObject({ readOnlyHint: false, destructiveHint: true });
   expect(config._meta.securitySchemes[0].scopes).toEqual(["obsidian.read", "obsidian.write"]);
-  const args = { vault: "main", path: "note.md", ...(name === "move_note" ? { destinationPath: "moved.md" } : {}) };
+  const args = { vault: "main", path: "note.md", expectedSha: "current", ...(name === "move_note" ? { destinationPath: "moved.md" } : {}) };
   expect(config.inputSchema.safeParse(args).success).toBe(true);
   for (const scopes of [[], ["obsidian.read"], ["obsidian.write"]]) {
     const result = await handler(args, { http: { authInfo: { scopes } } });
@@ -26,7 +26,7 @@ it.each(["move_note", "delete_note"])("%s requires read and write scopes and exp
   }
   expect(mutation).not.toHaveBeenCalled();
   const result = await handler(args, { http: { authInfo: { scopes: ["obsidian.read", "obsidian.write"] } } });
-  expect(result.structuredContent).toEqual({ ok: true });
+  expect(result.structuredContent).toMatchObject({ ok: true, requestId: expect.any(String) });
   expect(mutation).toHaveBeenCalledExactlyOnceWith(args);
 });
 

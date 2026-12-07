@@ -246,3 +246,25 @@ it("rejects forged success hashes even when IDs and source commit match", async 
     reason: "INVALID_STATE",
   });
 });
+
+it("reports source and deployed visibility separately until successful synchronization", async () => {
+  fixture();
+  state();
+  const note = fake.files()["main/社内共有/A.md"]!;
+  fake.modify({
+    "main/社内共有/A.md": note.replace("---\n", "---\npublic: true\n"),
+  });
+  expect(await s().status({ vault: "main", doc_id: A })).toMatchObject({
+    ok: true,
+    status: "更新待ち",
+    sourceVisibility: "public",
+    deployedVisibility: "internal",
+  });
+  state();
+  expect(await s().status({ vault: "main", doc_id: A })).toMatchObject({
+    ok: true,
+    status: "公開済み",
+    sourceVisibility: "public",
+    deployedVisibility: "public",
+  });
+});

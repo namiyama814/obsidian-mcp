@@ -1,3 +1,8 @@
+import type { SyncCoordinator } from "./sync-coordinator.ts";
+import {
+  GitHubRequestContext,
+  GitHubTransportError,
+} from "../github/transport.ts";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { nanoid } from "nanoid";
@@ -29,6 +34,9 @@ import {
   shared,
   validateGraph,
   withId,
+  visibility,
+  withVisibility,
+  type Visibility,
   type Issue,
   type Note,
 } from "./content.ts";
@@ -53,12 +61,18 @@ export type StopInput = {
   destinationPath: string;
   expectedSha: string;
 };
-type Input = PrepareInput | StopInput;
+export type VisibilityInput = {
+  vault: string;
+  path: string;
+  expectedSha: string;
+  visibility: Visibility;
+};
+type Input = PrepareInput | StopInput | VisibilityInput;
 type Token = {
   version: 1;
   repository: string;
   branch: string;
-  action: "publish" | "unpublish";
+  action: "publish" | "unpublish" | "visibility";
   input: Input;
   head: string;
   id: string;
@@ -69,6 +83,7 @@ export type PublicationOptions = {
   source: GitHubRepoConfig;
   planSecret?: string;
   office?: GitHubRepoConfig;
+  syncCoordinator?: (sourceCommit: string) => SyncCoordinator;
 };
 type Attachment = {
   source: string;
@@ -97,7 +112,23 @@ export function nextSync(now = new Date()) {
     .replace("Z", "+09:00");
 }
 export class PublicationService {
-  constructor(readonly options: PublicationOptions) {}
+  constructor(readonly options: PublicationOptions) {
+    if (options.source.context && options.office)
+      this.options = {
+        ...options,
+        office: { ...options.office, context: options.source.context },
+      };
+  }
+  private inRequest() {
+    const context = new GitHubRequestContext();
+    return new PublicationService({
+      ...this.options,
+      source: { ...this.options.source, context },
+      office: this.options.office
+        ? { ...this.options.office, context }
+        : undefined,
+    });
+  }
   private repo() {
     return new PublicationRepository(this.options.source);
   }
@@ -167,22 +198,54 @@ export class PublicationService {
       return fail(
         e instanceof PublicationError || e instanceof PathValidationError
           ? e.code
-          : "PUBLICATION_ERROR",
+          : e instanceof GitHubTransportError
+            ? e.code
+            : "PUBLICATION_ERROR",
         e instanceof PublicationError || e instanceof PathValidationError
           ? e.message
-          : "公開処理を安全に確認できません。変更結果を確認してください。",
+          : e instanceof GitHubTransportError
+            ? e.message
+            : "公開処理を安全に確認できません。変更結果を確認してください。",
+        e instanceof PublicationError && e.transport
+          ? {
+              httpStatus: e.transport.status,
+              retryAfter: e.transport.retryAfter,
+              retryable: e.transport.retryable,
+              mutationOutcome: e.transport.outcomeUnknown
+                ? "unknown"
+                : undefined,
+            }
+          : undefined,
       );
     }
   }
   async prepare(input: PrepareInput): Promise<ToolResult> {
+    if (!this.options.source.context) return this.inRequest().prepare(input);
     return this.prepareAction("publish", input);
   }
   async unpublish(
     input: StopInput | { planToken: string; confirm: boolean },
   ): Promise<ToolResult> {
+    if (!this.options.source.context) return this.inRequest().unpublish(input);
     if ("planToken" in input)
       return this.apply(input.planToken, input.confirm, [], "unpublish");
     return this.prepareAction("unpublish", input);
+  }
+  async setVisibility(
+    input:
+      | VisibilityInput
+      | { planToken: string; confirm: boolean; approvedAttachments?: string[] },
+  ): Promise<ToolResult> {
+    if (!this.options.source.context)
+      return this.inRequest().setVisibility(input);
+    if ("planToken" in input)
+      return this.apply(
+        input.planToken,
+        input.confirm,
+        input.approvedAttachments ?? [],
+        "visibility",
+      );
+    return this.prepareAction("visibility", input);
   }
   private prepareAction(
     action: Token["action"],
@@ -193,19 +256,20 @@ export class PublicationService {
       await repo.assertPrivate();
       const snapshot = await repo.snapshot();
       const built = await this.build(repo, snapshot, action, input);
-      const token = built.issues.length
-        ? null
-        : await this.sign({
-            version: 1,
-            repository: `${repo.config.owner}/${repo.config.repo}`,
-            branch: repo.config.branch,
-            action,
-            input,
-            head: snapshot.head,
-            id: built.id,
-            digest: hash(JSON.stringify(built.summary)),
-            expires: Date.now() + 30 * 60000,
-          });
+      const token =
+        built.issues.length || built.summary.changed === false
+          ? null
+          : await this.sign({
+              version: 1,
+              repository: `${repo.config.owner}/${repo.config.repo}`,
+              branch: repo.config.branch,
+              action,
+              input,
+              head: snapshot.head,
+              id: built.id,
+              digest: hash(JSON.stringify(built.summary)),
+              expires: Date.now() + 30 * 60000,
+            });
       return ok({
         ...built.summary,
         planToken: token,
@@ -220,7 +284,8 @@ export class PublicationService {
     planToken: string;
     confirm: boolean;
     approvedAttachments?: string[];
-  }) {
+  }): Promise<ToolResult> {
+    if (!this.options.source.context) return this.inRequest().publish(input);
     return this.apply(
       input.planToken,
       input.confirm,
@@ -251,13 +316,24 @@ export class PublicationService {
       await repo.assertPrivate();
       const head = await repo.head();
       // Search exact operation before expiry/conflict checks: retries of completed work are read-only.
-      const completed = (await repo.commits(head)).find((c) =>
+      const matches = (c: { commit: { message: string } }) =>
         c.commit.message
           .split("\n")
-          .includes(`Publication-Operation: ${marker}`),
-      );
+          .includes(`Publication-Operation: ${marker}`);
+      const completed =
+        head === token.head
+          ? undefined
+          : (await repo.commits(head, undefined, matches)).find(matches);
       if (completed)
-        return this.success(token.id, completed.sha, true, token.action);
+        return this.success(
+          token.id,
+          completed.sha,
+          true,
+          token.action,
+          token.action === "visibility"
+            ? (token.input as VisibilityInput).visibility
+            : undefined,
+        );
       if (Date.now() > token.expires)
         throw new PublicationError(
           "PLAN_EXPIRED",
@@ -294,32 +370,58 @@ export class PublicationService {
       )
         throw new PublicationError(
           "ATTACHMENT_APPROVAL_REQUIRED",
-          "予定された非共有添付をファイルごとに承認してください。",
+          "予定された公開対象の添付をファイルごとに承認してください。",
         );
       const commit = await repo.atomic(snapshot, built.changes, marker);
-      return this.success(built.id, commit, false, token.action);
+      return this.success(
+        built.id,
+        commit,
+        false,
+        token.action,
+        token.action === "visibility"
+          ? (token.input as VisibilityInput).visibility
+          : undefined,
+      );
     });
   }
-  private success(
+  private async success(
     id: string,
     commit: string,
     replay: boolean,
     action: Token["action"],
+    targetVisibility?: Visibility,
   ) {
+    // Replaying a source operation must never dispatch again: the original
+    // response may have been lost after GitHub accepted the workflow.
+    const sync =
+      replay && !this.options.syncCoordinator
+        ? ok({
+            synchronization: {
+              started: null,
+              reason: "REPLAY_NOT_DISPATCHED",
+              message:
+                "成功済みの操作です。同期ジョブは再起動していません。反映状況を確認してください。",
+            },
+          })
+        : await this.trigger({ expectedSourceCommit: commit });
     return ok({
       doc_id: id,
       url: `https://work.zuikaku.biz/docs/${id}`,
       sourceCommit: commit,
       replayed: replay,
+      ...(targetVisibility ? { visibility: targetVisibility } : {}),
       registration:
-        action === "publish" ? "原本登録成功" : "原本の公開停止登録成功",
+        action === "visibility"
+          ? "原本の公開範囲変更成功"
+          : action === "publish"
+            ? "原本登録成功"
+            : "原本の公開停止登録成功",
       nextSyncAt: nextSync(),
-      synchronization: {
-        started: false,
-        message: "毎時17分の同期を待ちます。GitHub側で遅延する場合があります。",
-      },
+      synchronization: sync.ok
+        ? sync.synchronization
+        : { started: false, reason: sync.error, message: sync.message },
       message:
-        action === "publish"
+        action !== "unpublish"
           ? "原本へ登録しました。本番への反映は同期成功後です。"
           : "同期が成功するまで本番に前回の資料が残ります。同じ廃止IDでの再公開はできません。",
     });
@@ -331,18 +433,21 @@ export class PublicationService {
     raw: Input,
     fixedId?: string,
   ): Promise<BuiltPlan> {
-    const vault = validateVaultName(raw.vault);
+    if (action === "visibility")
+      return this.buildVisibility(repo, snapshot, raw as VisibilityInput);
+    const input = raw as PrepareInput | StopInput;
+    const vault = validateVaultName(input.vault);
     if (vault !== "main")
       throw new PublicationError(
         "INVALID_VAULT",
         "社内サイトの公開対象Vaultはmainだけです。",
       );
-    const source = safePath(raw.path, true);
+    const source = safePath(input.path, true);
     const mode = action === "unpublish" ? "move" : (raw as PrepareInput).mode;
     if (!["move", "copy"].includes(mode))
       throw new PublicationError("INVALID_INPUT", "modeはmoveまたはcopyです。");
     const destination = safePath(
-      raw.destinationPath ??
+      input.destinationPath ??
         (shared(source) && mode === "move"
           ? source
           : `${SHARED}/${path.posix.basename(source)}`),
@@ -360,7 +465,7 @@ export class PublicationService {
     if (snapshot.entries.get(vault)?.type !== "tree")
       throw new PublicationError("INVALID_VAULT", "Vaultがありません。");
     const entry = repo.regular(snapshot, `${vault}/${source}`);
-    if (!raw.expectedSha || entry.sha !== raw.expectedSha)
+    if (!input.expectedSha || entry.sha !== input.expectedSha)
       throw new PublicationError("CONFLICT", "ノートSHAが変更されました。");
     if (source === destination && mode === "copy")
       throw new PublicationError(
@@ -561,7 +666,9 @@ export class PublicationService {
       )) {
         if (note.path === source) continue;
         try {
-          for (const ref of references(note.content)) {
+          for (const ref of references(note.content, {
+            allowAnchorHtml: !shared(note.path),
+          })) {
             let target: string | undefined;
             try {
               target = resolve(ref, note.path, allPaths).path;
@@ -771,11 +878,152 @@ export class PublicationService {
       stateHead: stateEvidence.head,
     };
   }
+  private async buildVisibility(
+    repo: PublicationRepository,
+    snapshot: Snapshot,
+    input: VisibilityInput,
+  ): Promise<BuiltPlan> {
+    const vault = validateVaultName(input.vault);
+    if (vault !== "main")
+      throw new PublicationError(
+        "INVALID_VAULT",
+        "公開範囲の変更対象Vaultはmainだけです。",
+      );
+    if (!["public", "internal"].includes(input.visibility))
+      throw new PublicationError(
+        "INVALID_INPUT",
+        "visibilityはpublicまたはinternalです。",
+      );
+    const source = safePath(input.path, true);
+    if (!shared(source))
+      throw new PublicationError(
+        "INVALID_PATH",
+        "社内共有配下の登録済み文書を指定してください。",
+      );
+    const entry = repo.regular(snapshot, `${vault}/${source}`);
+    if (!input.expectedSha || entry.sha !== input.expectedSha)
+      throw new PublicationError("CONFLICT", "ノートSHAが変更されました。");
+    const ledgerPath = `${vault}/${REGISTRY}`;
+    const ledger = registry(await repo.text(snapshot, ledgerPath));
+    await verifyHistory(repo, snapshot, vault, ledger);
+    const notes = await loadNotes(repo, snapshot, vault);
+    identities(notes, ledger);
+    const note = notes.find((n) => n.path === source);
+    if (!note?.id || !ledger.ids[note.id] || ledger.ids[note.id]!.retired)
+      throw new PublicationError(
+        "UNREGISTERED",
+        "登録済みの文書を指定してください。",
+      );
+    const before = visibility(note.content);
+    const changed = before !== input.visibility;
+    const paths = [...snapshot.entries.keys()]
+      .filter(
+        (p) =>
+          p.startsWith(`${vault}/`) && snapshot.entries.get(p)?.type === "blob",
+      )
+      .map((p) => p.slice(vault.length + 1));
+    const issues = await validateGraph(
+      repo,
+      snapshot,
+      vault,
+      notes,
+      paths.filter(shared),
+    );
+    const attachments: Attachment[] = [];
+    const links: { path: string; doc_id?: string; visibility: Visibility }[] =
+      [];
+    const attachmentUsers = new Map<string, string[]>();
+    // Compute shared attachment exposure from direct references only, matching officeSystem.
+    for (const current of notes) {
+      const publicNote = visibility(current.content) === "public";
+      try {
+        for (const ref of references(current.content)) {
+          const selected = resolve(
+            ref,
+            current.path,
+            paths.filter(shared),
+          ).path;
+          if (!selected) continue;
+          if (current.path === source && selected.endsWith(".md")) {
+            const linked = notes.find((n) => n.path === selected);
+            if (linked && !links.some((l) => l.path === selected))
+              links.push({
+                path: selected,
+                doc_id: linked.id,
+                visibility: visibility(linked.content),
+              });
+          } else if (!selected.endsWith(".md")) {
+            if (publicNote && current.path !== source)
+              attachmentUsers.set(selected, [
+                ...(attachmentUsers.get(selected) ?? []),
+                current.path,
+              ]);
+            if (
+              current.path === source &&
+              !attachments.some((a) => a.source === selected)
+            )
+              attachments.push({
+                source: selected,
+                destination: selected,
+                sha: repo.regular(snapshot, `${vault}/${selected}`).sha,
+                approvalRequired: changed && input.visibility === "public",
+              });
+          }
+        }
+      } catch (e) {
+        if (!(e instanceof PublicationError)) throw e;
+        // validateGraph already returns reference errors; malformed visibility fails above.
+      }
+    }
+    const content = changed
+      ? withVisibility(note.content, input.visibility)
+      : note.content;
+    return {
+      snapshot,
+      id: note.id,
+      changes: changed
+        ? [{ path: `${vault}/${source}`, content, mode: entry.mode }]
+        : [],
+      attachments,
+      issues,
+      summary: {
+        action: "visibility",
+        vault,
+        path: source,
+        doc_id: note.id,
+        url: `https://work.zuikaku.biz/docs/${note.id}`,
+        previousVisibility: before,
+        visibility: input.visibility,
+        changed,
+        audience:
+          input.visibility === "public"
+            ? "URLを知っている全員がログイン不要で閲覧できます。"
+            : "Accessで認証した @zuikaku.biz の全メールアドレスが閲覧できます。",
+        attachments: attachments.map((a) => ({
+          ...a,
+          remainsPublicVia: attachmentUsers.get(a.source) ?? [],
+        })),
+        linkedDocuments: links,
+        issues,
+        revisions: {
+          head: snapshot.head,
+          sourceSha: entry.sha,
+          registrySha: snapshot.entries.get(ledgerPath)?.sha,
+        },
+        message: !changed
+          ? "原本はすでに指定の公開範囲です。変更・同期は行いません。本番の状態はget_publication_statusで確認してください。"
+          : input.visibility === "public"
+            ? "文書と参照添付が外部公開されます。リンク先文書の公開範囲は変わりません。変更は同期成功後に反映します。"
+            : "変更は同期成功後に反映します。他の公開文書が参照する添付は公開のまま残ります。公開中に取得された内容は回収できません。",
+      },
+    };
+  }
   async status(input: {
     vault: string;
     path?: string;
     doc_id?: string;
   }): Promise<ToolResult> {
+    if (!this.options.source.context) return this.inRequest().status(input);
     const result = await this.result(async () => {
       const vault = validateVaultName(input.vault);
       if (vault !== "main")
@@ -828,6 +1076,7 @@ export class PublicationService {
       const base = {
         doc_id: id ?? null,
         sourceCommit: snapshot.head,
+        sourceVisibility: current ? visibility(current.content) : null,
         registration,
         deployStateCommit: evidence.head ?? null,
         nextSyncAt: nextSync(),
@@ -903,6 +1152,7 @@ export class PublicationService {
         return ok({
           ...base,
           status: same ? "公開済み" : failed ? "同期失敗" : "更新待ち",
+          deployedVisibility: visibility(old.content),
           deployedSourceCommit: state.sourceCommit,
           workerVersion: state.workerVersion,
           limitation:
@@ -936,6 +1186,7 @@ export class PublicationService {
     force?: boolean;
     expectedSourceCommit: string;
   }): Promise<ToolResult> {
+    if (!this.options.source.context) return this.inRequest().trigger(input);
     return this.result(async () => {
       const source = this.repo();
       await source.assertPrivate();
@@ -955,8 +1206,32 @@ export class PublicationService {
         });
       const office = new PublicationRepository(this.options.office);
       let dispatchAttempted = false;
+      const coordinator = this.options.syncCoordinator?.(
+        input.expectedSourceCommit,
+      );
+      const attemptId = crypto.randomUUID();
+      let claimed = false;
       try {
         await office.assertPrivate();
+        // If no binding is configured (older deployments/tests), retain conservative replay behavior.
+        if (coordinator) {
+          const lease = await coordinator.claim(attemptId);
+          claimed = lease.claimed;
+          if (!claimed)
+            return ok({
+              sourceRegistration: "unchanged",
+              synchronization: {
+                started: lease.receipt.status === "accepted" ? true : null,
+                reason:
+                  lease.receipt.status === "accepted"
+                    ? "ALREADY_DISPATCHED"
+                    : "DISPATCH_OUTCOME_UNKNOWN",
+                runId: lease.receipt.runId ?? null,
+                runUrl: lease.receipt.runUrl ?? null,
+              },
+            });
+        }
+        office.context.assertCapacity();
         dispatchAttempted = true;
         const dispatch = await office.api<
           { workflow_run_id?: number; html_url?: string } | undefined
@@ -964,6 +1239,18 @@ export class PublicationService {
           ref: "main",
           inputs: { force: input.force ?? false },
         });
+        if (claimed) {
+          try {
+            await coordinator!.complete(
+              attemptId,
+              "accepted",
+              dispatch?.workflow_run_id,
+              dispatch?.html_url,
+            );
+          } catch {
+            /* The persisted attempted record still prevents duplicate dispatch. */
+          }
+        }
         return ok({
           sourceRegistration: "unchanged",
           synchronization: {
@@ -976,23 +1263,30 @@ export class PublicationService {
           },
         });
       } catch (e) {
+        // Only a definite refusal/not-sent result can release this commit for an explicit retry.
+        const uncertain =
+          dispatchAttempted &&
+          !(
+            e instanceof PublicationError &&
+            e.transport &&
+            !e.transport.outcomeUnknown
+          );
+        if (claimed && !uncertain) {
+          try {
+            await coordinator!.complete(attemptId, "rejected");
+          } catch {
+            /* retain conservative attempted state */
+          }
+        }
         return ok({
           sourceRegistration: "unchanged",
           synchronization: {
-            started:
-              dispatchAttempted &&
-              e instanceof PublicationError &&
-              e.code === "GITHUB_UNAVAILABLE"
-                ? null
-                : false,
-            reason:
-              dispatchAttempted &&
-              e instanceof PublicationError &&
-              e.code === "GITHUB_UNAVAILABLE"
-                ? "DISPATCH_OUTCOME_UNKNOWN"
-                : e instanceof PublicationError
-                  ? e.code
-                  : "GITHUB_ERROR",
+            started: uncertain ? null : false,
+            reason: uncertain
+              ? "DISPATCH_OUTCOME_UNKNOWN"
+              : e instanceof PublicationError
+                ? e.code
+                : "GITHUB_ERROR",
             message:
               "起動受付の成否が不明な場合は自動再実行せず、Actionsで確認してください。原本登録は取り消しません。",
           },

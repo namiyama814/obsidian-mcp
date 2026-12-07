@@ -47,10 +47,11 @@ it("routes generic shared create, move and delete through publication tools with
     }),
   ).toMatchObject({ ok: false, error: "PUBLICATION_REQUIRED" });
   expect(
-    await client.deleteNote({ vault: "main", path: "社内共有/A.md" }),
+    await client.deleteNote({ vault: "main", path: "社内共有/A.md", expectedSha: "current" }),
   ).toMatchObject({ ok: false, error: "PUBLICATION_REQUIRED" });
   expect(
     await client.moveNote({
+      expectedSha: "current",
       vault: "main",
       path: "A.md",
       destinationPath: "社内共有/A.md",
@@ -58,6 +59,7 @@ it("routes generic shared create, move and delete through publication tools with
   ).toMatchObject({ ok: false, error: "PUBLICATION_REQUIRED" });
   expect(
     await client.moveNote({
+      expectedSha: "current",
       vault: "main",
       path: "社内共有/A.md",
       destinationPath: "Archive/A.md",

@@ -1,3 +1,6 @@
+/// <reference path="../bindings.generated.d.ts" />
+import { PublicationSyncCoordinator } from "./publication/sync-coordinator.ts";
+export { PublicationSyncCoordinator };
 import {
   OAuthResourceServer,
   type AuthorizationServerBinding,
@@ -6,7 +9,8 @@ import {
 import { createMcpHandler } from "agents/mcp/server";
 import type { AuthProps } from "../../shared/src/scopes.ts";
 import { REQUIRED_SCOPES } from "../../shared/src/scopes.ts";
-import { PublicationService } from "./publication/service.ts";
+import { publicationExecutor } from "./publication/executor-client.ts";
+export { PublicationExecutor } from "./publication/executor.ts";
 import { GitHubObsidianClient } from "./github/client.ts";
 import { createObsidianMcpServer } from "./mcp-server.ts";
 
@@ -18,18 +22,11 @@ const VERIFIED_OAUTH_CONTEXT = Symbol.for(
   "cloudflare.workers-oauth-provider.verified-context.v1",
 );
 
-export interface Env {
+export interface Env extends Omit<McpWorkerBindings, "AUTH_SERVER"> {
   AUTH_SERVER: AuthorizationServerBinding<AuthProps>;
   GITHUB_REPO_TOKEN: string;
   PUBLICATION_PLAN_SECRET?: string;
   OFFICE_GITHUB_TOKEN?: string;
-  GITHUB_OWNER: string;
-  GITHUB_REPO: string;
-  GITHUB_BRANCH: string;
-  /** Canonical MCP resource URL, e.g. https://obsidian-mcp.<account>.workers.dev/mcp */
-  MCP_RESOURCE_URL: string;
-  /** Authorization server issuer, e.g. https://obsidian-mcp-auth.<account>.workers.dev */
-  AUTH_ISSUER: string;
 }
 
 function attachVerifiedContext(ctx: OAuthResourceContext<AuthProps>): void {
@@ -66,7 +63,6 @@ function createResourceServer(env: Env) {
         console.log("mcp_request", {
           method: request.method,
           path: url.pathname,
-          user: ctx.props?.githubLogin,
           scopes: ctx.auth.scope,
         });
 
@@ -97,13 +93,9 @@ function createResourceServer(env: Env) {
               ) {
                 const method = (body as { method: string }).method;
                 if (method === "initialize") {
-                  console.log("mcp_initialize", {
-                    user: ctx.props?.githubLogin,
-                  });
+                  console.log("mcp_initialize");
                 } else if (method === "tools/list") {
-                  console.log("mcp_tools_list", {
-                    user: ctx.props?.githubLogin,
-                  });
+                  console.log("mcp_tools_list");
                 }
               }
             })
@@ -117,24 +109,13 @@ function createResourceServer(env: Env) {
             createObsidianMcpServer({
               client,
               resourceMetadataUrl,
-              publication: new PublicationService({
-                source: client.config,
-                planSecret: handlerEnv.PUBLICATION_PLAN_SECRET,
-                office: handlerEnv.OFFICE_GITHUB_TOKEN
-                  ? {
-                      owner: "zuikakuedit",
-                      repo: "officeSystem",
-                      branch: "main",
-                      token: handlerEnv.OFFICE_GITHUB_TOKEN,
-                    }
-                  : undefined,
-              }),
+              publication: publicationExecutor(handlerEnv.PUBLICATION_EXECUTOR),
             }),
           {
             route: "/mcp",
             onerror: (error) => {
               console.error("mcp_handler_error", {
-                message: error.message,
+                code: "MCP_HANDLER_ERROR",
               });
             },
           },

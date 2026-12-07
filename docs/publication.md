@@ -2,7 +2,7 @@
 
 この機能は、原本 `namiyama814/obsidian` の `main` ブランチに、ノート・承認された添付・ID台帳を一つのコミットで登録します。対象Vaultは `main` です。利用者は「利用者の操作」まで読めば使えます。以降はクライアント実装・管理・問題解決の参照用です。通常のビルド・同期は原本を読み取るだけです。
 
-**`main/社内共有/` に置くと、Cloudflare Accessで認証した `@zuikaku.biz` の全メールアドレスが閲覧できます。** ファイルごとの閲覧制限はありません。非共有ノートは自動公開しません。非共有添付はファイルごとの承認がある場合だけコピーし、元添付を残します。
+**`main/社内共有/` に置くと、Cloudflare Accessで認証した `@zuikaku.biz` の全メールアドレスが閲覧できます。** 文書ごとに外部公開を選ぶ場合は、下記の `set_publication_visibility` を使います。非共有ノートは自動公開しません。非共有添付はファイルごとの承認がある場合だけコピーし、元添付を残します。
 
 原本登録と本番反映は別です。原本の更新後、officeSystemの同期が成功してから `https://work.zuikaku.biz/docs/<doc_id>` に反映されます。毎時17分に同期予定があり、GitHub側で遅れる場合があります。
 
@@ -18,8 +18,8 @@ MCPクライアントは次の順に処理します。
 2. `prepare_publication` を `mode: copy` で呼びます。配置先省略時は `社内共有/提案.md` です。
 3. 配置先、会社ドメイン全員が閲覧すること、必要な添付と変更予定を提示します。
 4. 利用者がノートの公開と添付の一覧を承認したら、返された `planToken` をそのまま `publish_note` へ渡します。
-5. 「原本登録成功」、固定ID、予定URL、原本コミット、次回同期予定を返します。この時点を「本番公開完了」とは表現しません。
-6. `get_publication_status` で反映状況を確認します。明示的に「今すぐ同期も起動して」と依頼された場合だけ `trigger_publication_sync` を使います。
+5. 原本登録に成功したら、officeSystemの `sync.yml` を `force: false` で自動起動します。「原本登録成功」、固定ID、予定URL、原本コミット、起動受付結果、次回定期同期予定を返します。この時点を「本番公開完了」とは表現しません。
+6. `get_publication_status` で反映状況を確認します。自動起動のために追加の依頼は不要です。別途、手動で同期する場合は `trigger_publication_sync` を使います。
 
 元ノートを移す場合は `mode: move` です。移動で他ノートのリンクが壊れる場合は、修正対象を返して停止します。参照元のノートを無断で変更しません。
 
@@ -27,9 +27,43 @@ MCPクライアントは次の順に処理します。
 
 > 社内共有の「提案.md」を「保管/提案.md」へ戻して公開を停止して。
 
-公開停止は `unpublish_note` を二回呼びます。最初は移動先とSHAで予定を確認し、承認後は `planToken` と `confirm: true` だけを渡します。他の公開文書のリンクが壊れる場合は停止します。原本とIDは非共有フォルダで保持し、台帳のIDを廃止します。移動後も解決できるよう、ノート内のリンクを必要な範囲だけ書き換えます。元から解決できない参照やHTMLがある場合は`warnings`に返し、原文を保持して取り下げます。同期成功まで本番に前回の資料が残ります。
+公開停止は `unpublish_note` を二回呼びます。最初は移動先とSHAで予定を確認し、承認後は `planToken` と `confirm: true` だけを渡します。他の公開文書のリンクが壊れる場合は停止します。原本とIDは非共有フォルダで保持し、台帳のIDを廃止します。移動後も解決できるよう、ノート内のリンクを必要な範囲だけ書き換えます。元から解決できない参照やHTMLがある場合は`warnings`に返し、原文を保持して取り下げます。公開停止の原本登録後も同期ジョブを自動起動します。同期成功まで本番に前回の資料が残ります。
 
 **廃止IDは復活できません。** 別文書として新しいIDで再公開する場合は `copy` を使い、過去に別IDを登録していない共有パスを指定してください。台帳に保存された初回パスを別IDへ付け替えることも、既存仕様で禁止されています。
+
+## 文書を外部公開・社内限定に切り替える
+
+登録済みの `main/社内共有/` の文書に `set_publication_visibility` を使います。文書ID・URL・本文・台帳は維持し、Frontmatterの `public` だけを変更します。社内限定への変更は、文書を取り下げてIDを廃止する `unpublish_note` とは別の操作です。
+
+1. `read_note` で最新のSHAを取得します。
+2. 次の引数で変更予定を作成します。この呼び出しでは原本を変更しません。
+
+```json
+{
+  "vault": "main",
+  "path": "社内共有/提案.md",
+  "expectedSha": "read_noteで取得したSHA",
+  "visibility": "public"
+}
+```
+
+`public` はログイン不要の外部公開、`internal` は会社メール認証による社内限定です。返された公開範囲、添付、リンク先を確認します。外部公開時は、`approvalRequired: true` の添付もすべて外部へ公開されます。文書へのリンクがあっても、そのリンク先の公開範囲は変わりません。
+
+3. 公開範囲と添付ごとの承認を得て、同じツールへ確認トークンだけを渡します。
+
+```json
+{
+  "planToken": "準備で返った確認トークン",
+  "confirm": true,
+  "approvedAttachments": ["社内共有/添付/図.png"]
+}
+```
+
+承認不要の添付は `approvedAttachments` に含めません。変更予定の有効期限は30分です。準備後に原本ブランチが変わると競合として停止します。原本がすでに指定範囲なら `changed: false`、`planToken: null` を返し、変更・同期を行いません。
+
+確定後は原本へ一括登録し、同期を自動起動します。成功応答は原本の変更成功であり、本番反映の完了ではありません。`get_publication_status` の `sourceVisibility` と、検証済み成功状態がある場合の `deployedVisibility` で確認してください。状態の「公開済み」はサイトへの配信完了を表し、社外公開かどうかはこれらのフィールドで区別します。現在のAccess設定を検査した結果ではありません。
+
+社内限定に戻しても、他の外部公開文書が使う添付は公開のままです。準備結果の `remainsPublicVia` に、その参照元文書を返します。公開中に取得された内容は回収できません。通信結果が不明なら、同じ `planToken` で再試行します。成功済み操作の再送では、同期を重複起動しません。
 
 ## MCPツールの入力と戻り値
 
@@ -39,6 +73,7 @@ MCPクライアントは次の順に処理します。
 | `publish_note` | `obsidian.read` + `obsidian.write` | `planToken`, `confirm: true`, `approvedAttachments` |
 | `get_publication_status` | `obsidian.read` | `vault`と、`path`または`doc_id`の一方 |
 | `unpublish_note` | `obsidian.read` + `obsidian.write` | 準備時: `vault`, `path`, `destinationPath`, `expectedSha`。適用時: `planToken`, `confirm: true` |
+| `set_publication_visibility` | `obsidian.read` + `obsidian.write` | 準備: `vault`, `path`, `expectedSha`, `visibility: public/internal`。確定: `planToken`, `confirm: true`, `approvedAttachments?` |
 | `trigger_publication_sync` | `obsidian.read` + `obsidian.write` | `expectedSourceCommit`, `force?`（既定`false`） |
 
 準備の例です。以下の値は説明用で、そのまま適用できません。
@@ -99,15 +134,15 @@ MCPクライアントは次の順に処理します。
 | `VERIFICATION_LIMIT`・`TREE_TRUNCATED` | 検証を省略せず停止する。管理者が履歴・データ量とWorkerの制限を確認する |
 | `GITHUB_TIMEOUT`・`GITHUB_UNAVAILABLE` | タイムアウト・通信失敗。適用中に発生した場合は同じ`planToken`で成否を確認する |
 | `GITHUB_REDIRECT_REJECTED` | APIが3xxを返した。自動追従はせず、管理者が移転先と設定を確認する |
-| `GITHUB_RATE_LIMITED` | HTTP 429。時間を置き、適用の再確認には同じ`planToken`を使用する |
+| `GITHUB_RATE_LIMITED` | HTTP 403/429またはGraphQLの制限。retryAfterがあれば従い、適用の再確認には同じ`planToken`を使用する |
 | `GITHUB_INVALID_RESPONSE` | 応答のJSON、本文の完全性、サイズ、Git SHAを確認できないため停止した |
 | `DISPATCH_OUTCOME_UNKNOWN` | 起動が受け付けられた可能性があるため自動再実行せず、Actionsを確認する |
 
-再実行では、コミットの操作識別子を検索し、成功済みなら同じID・コミットを返します。期限切れやブランチ変更より先に成功済み操作を確認するため、成功直後の応答喪失でもIDを再発行しません。
+再実行では、コミットの操作識別子を検索し、成功済みなら同じID・コミットを返します。期限切れやブランチ変更より先に成功済み操作を確認するため、成功直後の応答喪失でもIDを再発行しません。PUBLICATION_SYNCの永続記録で受付済み・成否不明の同期は再送しません。原本コミット後に同期が未試行なら、同じ確認トークンで回復できます。bindingのない旧構成では`REPLAY_NOT_DISPATCHED`として再送を抑止します。応答を受け取れなかった場合は、`get_publication_status` またはActionsで起動・反映状況を確認してください。
 
 ## 管理者の初回設定
 
-利用者のGitHubログイン、許可アカウント制限、MCP OAuth scopeは既存のものを使います。新しいCloudflareアカウントやストレージは不要です。
+利用者のGitHubログイン、許可アカウント制限、MCP OAuth scopeは既存のものを使います。CloudflareアカウントとSecretは既存のものを使います。同期起動の記録用に、Wrangler設定のPUBLICATION_SYNC（SQLite-backed Durable Object）とmigrationを反映してください。
 
 Cloudflare Dashboardの **Workers & Pages → obsidian-mcp → Settings → Variables and Secrets** で次を設定します。値はSecretとして保存し、ソース・Issue・チャットへ貼り付けないでください。
 
@@ -115,9 +150,9 @@ Cloudflare Dashboardの **Workers & Pages → obsidian-mcp → Settings → Vari
 | --- | --- |
 | `GITHUB_REPO_TOKEN` | 既存の原本専用Fine-grained PAT。`namiyama814/obsidian`のContents読取・書込、Metadata読取。JSON台帳にも同じContents権限を使う |
 | `PUBLICATION_PLAN_SECRET` | パスワードマネージャー等で作る32文字以上のランダムな秘密値。確認トークンのHMAC-SHA-256署名用 |
-| `OFFICE_GITHUB_TOKEN` | 任意。Resource owner `zuikakuedit`、対象を`officeSystem`だけに限定した別のFine-grained PAT。Contents読取、Actions書込、Metadata読取 |
+| `OFFICE_GITHUB_TOKEN` | 自動同期に必要。Resource owner `zuikakuedit`、対象を`officeSystem`だけに限定した別のFine-grained PAT。Contents読取、Actions書込、Metadata読取 |
 
-状態取得だけなら `OFFICE_GITHUB_TOKEN` のActionsは読取でも使えます。手動同期はActions書込がないと失敗し、毎時17分を待つ結果を返します。Secret自体がなければ公開の原本登録はできますが、本番状態は「状態を確認できない」、手動同期は未設定として返します。
+状態取得だけなら `OFFICE_GITHUB_TOKEN` のActionsは読取でも使えます。自動・手動同期にはActions書込が必要です。起動に失敗しても原本登録は取り消さず、起動結果と次回の毎時17分の定期同期予定を返します。Secret自体がなければ原本登録はできますが、本番状態は「状態を確認できない」、同期は `OFFICE_TOKEN_NOT_CONFIGURED` として返します。
 
 officeSystemが持つ `OBSIDIAN_READ_TOKEN` の権限は広げません。officeSystemのCloudflareトークンをこのMCPへ設定する必要もありません。
 
@@ -143,7 +178,7 @@ GitHub認証は `PUBLICATION_TEST_TOKEN`、または既存の`gh`認証から取
 
 次の制約があります。
 
-- Markdown・台帳は1ファイル1MB、添付は25MiBまで検証します。一つの原本RepositoryクライアントにつきGit blobの読込合計32MiB、API呼出し800回を上限とし、超過や履歴欠落は停止します。WorkerプランやGitHub側の制限が先に適用される場合もあります。
+- Markdown・台帳は1ファイル1MB、添付は25MiBまで検証します。Git blobの読込合計は一つのRepositoryクライアントにつき32MiB、GitHubへのfetchは一つのMCP HTTPリクエスト全体で45 attemptを既定上限とし、超過や履歴欠落は停止します。WorkerプランやGitHub側の制限が先に適用される場合もあります。
 - 移動時の参照確認ではVaultの通常Markdownを走査します。検証できないFrontmatter・構文や大きすぎるノートがある場合、部分確認で進めません。
 - 添付は共有フォルダ直下へコピーします。同名の別添付、既存の配置先、曖昧なWikiリンクは停止します。本文やコードの一括再整形はしません。
 - 生HTML、SVG、外部画像、ObsidianブロックID参照、原文位置を特定できないエスケープ・実体参照を含むリンクは停止します。ノート全文の埋め込みはofficeSystem同様に閲覧リンク扱いです。

@@ -13,7 +13,7 @@ function mockRepo(notes: Record<string, string>, options: { search?: string[]; t
       if (options.search) return json({ items: options.search.map(path => ({ path: `main/${path}`, name: path.split('/').pop() })) });
       return json({}, 403);
     }
-    if (path.includes('/branches/')) return json({ commit: { sha: 'tree' } });
+    if (path.includes('/branches/')) return json({ commit: { sha: 'a'.repeat(40) } });
     if (path.includes('/git/trees/')) return json({ truncated: options.treeTruncated ?? false, tree: Object.keys(notes).map(path => ({ type: 'blob', path: `main/${path}`, sha: 'current', size: notes[path]!.length })) });
     if (path.endsWith('/contents/main')) return json([]);
     if (path.endsWith('/commits')) return json([{ sha: 'commit', commit: { message: 'updated', committer: { date: options.commitDate ?? '2026-10-10T00:00:00Z' }, author: { name: 'Author', date: '2026-10-01T00:00:00Z' } } }]);
@@ -57,12 +57,25 @@ it('rejects invalid dates and folder traversal before accessing note contents', 
 it('reports bounded scans, continues without duplicates, and exposes truncated trees', async () => {
   const notes = Object.fromEntries(Array.from({ length: 81 }, (_, index) => [`${String(index).padStart(3, '0')}.md`, index === 80 ? 'needle' : 'other']));
   mockRepo(notes);
-  const client = new GitHubObsidianClient(config);
-  expect(await client.searchNotes({ vault: 'main', query: 'needle', scanOffset: 0 })).toMatchObject({ count: 0, scanned: 80, truncated: true, nextScanOffset: 80 });
-  expect(await client.searchNotes({ vault: 'main', query: 'needle', scanOffset: 80 })).toMatchObject({ count: 1, scanned: 1, truncated: false, nextScanOffset: null });
+  let offset = 0, head: string | undefined, matches = 0, pages = 0;
+  do {
+    const result = await new GitHubObsidianClient(config).searchNotes({ vault: 'main', query: 'needle', scanOffset: offset, scanHead: head });
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error('Scan failed');
+    expect(Number(result.scanned)).toBeLessThan(80);
+    matches += Number(result.count);
+    head = String(result.scanHead);
+    pages++;
+    if (result.nextScanOffset === null) break;
+    expect(Number(result.nextScanOffset)).toBeGreaterThan(offset);
+    offset = Number(result.nextScanOffset);
+  } while (pages < 5);
+  expect(matches).toBe(1);
+  expect(pages).toBe(3);
   mockRepo({ 'a.md': 'needle' }, { treeTruncated: true });
-  expect(await client.searchNotes({ vault: 'main', query: 'needle', scanOffset: 0 })).toMatchObject({ truncated: true, nextScanOffset: null });
+  expect(await new GitHubObsidianClient(config).searchNotes({ vault: 'main', query: 'needle', scanOffset: 0 })).toMatchObject({ truncated: true, nextScanOffset: null });
 });
+
 it('batch reads keep order, partial errors, and proper GitHub commit metadata', async () => {
   mockRepo({ 'a.md': 'hello' });
   const client = new GitHubObsidianClient(config);
@@ -81,7 +94,7 @@ it('edits only the requested section and writes with the observed SHA', async ()
   expect(body.sha).toBe('current');
   expect(Buffer.from(body.content, 'base64').toString()).toBe('# Title\nintro\n## Decisions\nnew\n\n## Next\nkeep');
 });
-it('does not write stale, missing or ambiguous headings, including a race during the second read', async () => {
+it('does not write stale, missing or ambiguous headings, including a race rejected by the conditional write', async () => {
   const fetch = mockRepo({ 'a.md': '## A\none\n## A\ntwo' });
   const client = new GitHubObsidianClient(config);
   expect(await client.updateNoteSection({ vault: 'main', path: 'a.md', heading: 'A', content: 'new', expectedSha: 'stale' })).toMatchObject({ error: 'CONFLICT' });
@@ -90,11 +103,12 @@ it('does not write stale, missing or ambiguous headings, including a race during
   const implementation = fetch.getMockImplementation()!;
   let reads = 0;
   fetch.mockImplementation(async (url, init) => {
+    if (init?.method === 'PUT') return json({}, 409);
     if (String(url).includes('/contents/main/a.md') && !init?.method && ++reads === 2) return json(file('## A\nconcurrent edit', 'changed'));
     return implementation(url, init);
   });
   expect(await client.updateNoteSection({ vault: 'main', path: 'a.md', heading: 'A', occurrence: 1, content: 'new', expectedSha: 'current' })).toMatchObject({ error: 'CONFLICT', currentSha: 'changed' });
-  expect(fetch.mock.calls.some(([, init]) => init?.method === 'PUT')).toBe(false);
+  expect(fetch.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(1);
 });
 it('returns backlinks with source excerpts and excludes self-links and unrelated notes', async () => {
   mockRepo({ 'Projects/target.md': '[[target]]', 'Inbox/source.md': 'intro\n[[Projects/target#heading|alias]]', 'other.md': 'plain target mention' });

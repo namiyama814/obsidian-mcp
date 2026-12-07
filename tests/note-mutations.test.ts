@@ -85,7 +85,7 @@ describe("note deletion", () => {
     const fetchMock = mockDelete();
     expect(await client().deleteNote({ vault: "main", path: "old.md", expectedSha: "blob" })).toMatchObject({ ok: true, deleted: true, commitSha: "deleted-commit" });
     const call = fetchMock.mock.calls.find(([, init]) => init?.method === "DELETE");
-    expect(JSON.parse(String(call?.[1]?.body))).toEqual({ sha: "blob", branch: "feature/notes", message: "MCP: delete main/old.md" });
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({ sha: "blob", branch: "feature/notes", message: expect.stringMatching(/^MCP: delete main\/old.md\n\nObsidian-Operation: /) });
   });
   it("refuses stale reads and missing notes without deletion", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
@@ -97,11 +97,43 @@ describe("note deletion", () => {
   });
   it("reports a concurrent delete/edit conflict", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {}); mockDelete(409);
-    expect(await client().deleteNote({ vault: "main", path: "old.md" })).toMatchObject({ ok: false, error: "CONFLICT" });
+    expect(await client().deleteNote({ vault: "main", path: "old.md", expectedSha: "blob" })).toMatchObject({ ok: false, error: "CONFLICT" });
   });
   it("rejects traversal and non-Markdown before fetching", async () => {
     const fetchMock = vi.fn(); vi.stubGlobal("fetch", fetchMock);
     for (const path of ["../note.md", "note.txt"]) expect((await client().deleteNote({ vault: "main", path })).ok).toBe(false);
     expect(fetchMock).not.toHaveBeenCalled();
   });
+});
+
+it("reconciles a successful move whose final PATCH response was lost", async () => {
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const fetcher = mockMove();
+  const original = fetcher.getMockImplementation()!;
+  let published = false;
+  fetcher.mockImplementation(async (url, init) => {
+    if (init?.method === "PATCH") { published = true; throw new TypeError("lost response"); }
+    if (published && url.includes("/git/ref/heads/")) return response({ object: { sha: "new-commit" } });
+    return original(url, init);
+  });
+  expect(await client().moveNote(move)).toMatchObject({ ok: true, commitSha: "new-commit" });
+  expect(fetcher.mock.calls.filter(([, init]) => init?.method === "PATCH")).toHaveLength(1);
+});
+it("reconciles a successful deletion using absence and its commit operation marker", async () => {
+  vi.spyOn(console, "log").mockImplementation(() => {});
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  let deleted = false, message = "";
+  const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+    if (url.includes("/contents/main?")) return response([]);
+    if (init?.method === "DELETE") {
+      deleted = true; message = JSON.parse(String(init.body)).message;
+      throw new TypeError("lost response");
+    }
+    if (url.includes("/commits?")) return response([{ sha: "deleted-commit", commit: { message } }]);
+    return deleted ? response({}, 404) : response({ type: "file", sha: "blob" });
+  });
+  vi.stubGlobal("fetch", fetcher);
+  expect(await client().deleteNote({ vault: "main", path: "old.md", expectedSha: "blob" })).toMatchObject({ ok: true, deleted: true, commitSha: "deleted-commit" });
+  expect(fetcher.mock.calls.filter(([, init]) => init?.method === "DELETE")).toHaveLength(1);
 });

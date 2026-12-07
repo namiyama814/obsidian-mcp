@@ -77,3 +77,17 @@ officeSystem、原本 `namiyama814/obsidian`、Cloudflare Accessの設定や認�
 - `OFFICE_GITHUB_TOKEN`はWorkerにも実行環境にもないため登録していません。既存のGitHub CLI用認証をofficeSystem専用トークンとして転用していません。
 
 実資料への操作、officeSystemの本番同期起動、Cloudflare Accessや閲覧サイトの変更は行っていません。
+
+## 文書ごとの公開範囲変更（2026年10月19日）
+
+`set_publication_visibility` を追加しました。`public` はログイン不要、`internal` は会社メール認証です。準備と確定を同じツールの二段階で扱い、署名付き予定・添付ごとの承認・SHAとブランチの競合確認を行います。確定後は原本コミットと同期起動結果を分けて返します。文書IDとURLを維持し、本文と台帳は変更しません。
+
+- 型チェック、16ファイル176テスト、Wranglerのdry-runに成功しました。
+- 実際のMCP HTTP transportでツール一覧、入力検証、OAuth scope拒否、準備、確定を検証しました。外部GitHub応答には架空データを使いました。
+- 外部公開・社内限定、添付承認、他の公開文書による添付の公開継続、トークン改変・期限切れ・異種操作、競合、再送時の重複登録・同期防止、変更不要時の無操作、Frontmatterコメント・BOM・改行・本文の維持を検証しました。
+- `get_publication_status` は `sourceVisibility` と、成功状態を検証できた場合の `deployedVisibility` を返します。反映待ちの間に両者が異なる場合もテストしています。
+- 本番Worker `obsidian-mcp` へデプロイしました。バージョンは `ec0fe9a4-e7ac-4e6f-bc24-f71511d71d3d`、起動時間は98msです。既存SecretとOAuth Service Bindingを使用しています。
+- 本番のヘルス・OAuthメタデータは200、未認証MCPはBearer認証要求付き401でした。認証済みMCPで実文書の `sourceVisibility: internal` と `deployedVisibility: internal` を取得できました。
+- 実文書の公開範囲変更と、この検証目的での本番サイト同期は実行していません。新ツールの変更操作はローカルの実MCP transportと模擬GitHubで確認しています。
+
+使い方は[文書を外部公開・社内限定に切り替える](publication.md#文書を外部公開社内限定に切り替える)を参照してください。

@@ -59,7 +59,10 @@ export class FakeGitHub {
       ? (this.trees.get(this.commits.get(parents[0]!.sha)!.tree) ?? [])
       : [];
     const changed = [
-      ...new Set([...old.map((e) => e.path), ...Object.keys(files)]),
+      ...new Set([
+        ...old.filter((e) => e.type !== "tree").map((e) => e.path),
+        ...Object.keys(files),
+      ]),
     ].filter(
       (p) =>
         old.find((e) => e.path === p)?.sha !==
@@ -77,21 +80,56 @@ export class FakeGitHub {
     return id;
   }
   tree(entries: Entry[]) {
-    const map = new Map(
-      entries.filter((e) => e.type !== "tree").map((e) => [e.path, e]),
-    );
-    for (const entry of [...map.values()]) {
-      const parts = entry.path.split("/");
-      for (let i = 1; i < parts.length; i++) {
-        const p = parts.slice(0, i).join("/");
-        if (!map.has(p))
-          map.set(p, { path: p, type: "tree", mode: "040000", sha: sha(p) });
+    const files = entries.filter((e) => e.type !== "tree");
+    const build = (prefix: string): { sha: string; entries: Entry[] } => {
+      const children: Entry[] = [],
+        descendants: Entry[] = [];
+      const folders = new Set<string>();
+      for (const entry of files) {
+        if (!entry.path.startsWith(prefix)) continue;
+        const relative = entry.path.slice(prefix.length),
+          slash = relative.indexOf("/");
+        if (slash < 0) children.push({ ...entry, path: relative });
+        else folders.add(relative.slice(0, slash));
       }
-    }
-    const all = [...map.values()].sort((a, b) => a.path.localeCompare(b.path));
-    const id = sha(JSON.stringify(all));
-    this.trees.set(id, all);
-    return id;
+      for (const folder of folders) {
+        const subtree = build(prefix + folder + "/");
+        children.push({
+          path: folder,
+          type: "tree",
+          mode: "040000",
+          sha: subtree.sha,
+        });
+        descendants.push(
+          ...subtree.entries.map((e) => ({
+            ...e,
+            path: folder + "/" + e.path,
+          })),
+        );
+      }
+      children.sort((a, b) =>
+        Buffer.compare(
+          Buffer.from(a.path + (a.type === "tree" ? "/" : "")),
+          Buffer.from(b.path + (b.type === "tree" ? "/" : "")),
+        ),
+      );
+      const raw = Buffer.concat(
+        children.map((e) =>
+          Buffer.concat([
+            Buffer.from(`${e.mode.replace(/^0+/, "")} ${e.path}\0`),
+            Buffer.from(e.sha, "hex"),
+          ]),
+        ),
+      );
+      const id = createHash("sha1")
+        .update(`tree ${raw.length}\0`)
+        .update(raw)
+        .digest("hex");
+      const all = [...children, ...descendants];
+      this.trees.set(id, all);
+      return { sha: id, entries: all };
+    };
+    return build("").sha;
   }
   files(branch = "main") {
     const c = this.commits.get(this.refs.get(branch)!)!;
@@ -126,6 +164,51 @@ export class FakeGitHub {
       const repository: Record<string, unknown> = {};
       for (const [key, oid] of Object.entries(body.variables)) {
         if (!/^s\d+$/.test(key)) continue;
+        if (String(body.query).includes(`o${key.slice(1)}:object`)) {
+          const inlineTree = (id: string, depth: number): unknown => ({
+            __typename: "Tree",
+            oid: id,
+            entries: this.trees
+              .get(id)!
+              .filter((e) => !e.path.includes("/"))
+              .map((e) => ({
+                name: e.path,
+                oid: e.sha,
+                type: e.type,
+                mode: parseInt(e.mode, 8),
+                size: e.size ?? 0,
+                ...(depth > 0 && e.type === "tree"
+                  ? { object: inlineTree(e.sha, depth - 1) }
+                  : {}),
+              })),
+          });
+          const commit = this.commits.get(String(oid));
+          const tree = this.trees.get(String(oid));
+          repository[`o${key.slice(1)}`] = commit
+            ? {
+                __typename: "Commit",
+                oid,
+                tree: String(body.query).includes("entries")
+                  ? inlineTree(commit.tree, 2)
+                  : { oid: commit.tree },
+              }
+            : tree
+              ? {
+                  __typename: "Tree",
+                  oid,
+                  entries: tree
+                    .filter((e) => !e.path.includes("/"))
+                    .map((e) => ({
+                      name: e.path,
+                      oid: e.sha,
+                      type: e.type,
+                      mode: parseInt(e.mode, 8),
+                      size: e.size ?? 0,
+                    })),
+                }
+              : null;
+          continue;
+        }
         const bytes = this.blobs.get(String(oid));
         repository[`b${key.slice(1)}`] = bytes
           ? {

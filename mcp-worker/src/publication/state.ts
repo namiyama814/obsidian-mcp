@@ -169,18 +169,30 @@ export async function deployedNotes(
       await repo.blob(repo.regular(snapshot, `${vault}/${p}`).sha),
       "base64",
     );
-  const markdown = await Promise.all(
-    notes.map(async (n) => ({ path: n.path, bytes: await bytes(n.path) })),
-  );
-  const attachments: { path: string; bytes: Uint8Array }[] = [];
-  for (const p of state.attachments)
-    attachments.push({ path: p, bytes: await bytes(p) });
+  const digestPaths = async (paths: string[]) => {
+    const digest = createHash("sha256");
+    for (const p of [...paths].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))) {
+      const name = Buffer.from(p),
+        value = await bytes(p);
+      digest
+        .update(String(name.length) + ":")
+        .update(name)
+        .update(String(value.length) + ":")
+        .update(value);
+    }
+    return digest.digest("hex");
+  };
+  const markdownHash = await digestPaths(notes.map((n) => n.path));
+  const contentHash = await digestPaths([
+    ...notes.map((n) => n.path),
+    ...state.attachments,
+  ]);
   const registryHash = createHash("sha256")
     .update(await bytes(".docs-id-registry.json"))
     .digest("hex");
   if (
-    digestFiles(markdown) !== state.markdownHash ||
-    digestFiles([...markdown, ...attachments]) !== state.contentHash ||
+    markdownHash !== state.markdownHash ||
+    contentHash !== state.contentHash ||
     registryHash !== state.registryHash
   )
     throw new PublicationError(

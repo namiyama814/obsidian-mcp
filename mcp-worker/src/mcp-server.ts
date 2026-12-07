@@ -6,7 +6,7 @@ import {
   jsonToolResult,
   type ToolResult,
 } from "../../shared/src/response.ts";
-import { PublicationService } from "./publication/service.ts";
+import type { PublicationService } from "./publication/service.ts";
 import type { GitHubObsidianClient } from "./github/client.ts";
 
 type AuthInfoLike = {
@@ -44,27 +44,17 @@ function scopeDenied(
 }
 
 function logToolCall(name: string, args: Record<string, unknown>): void {
-  // Never log note body / tokens.
-  const safe: Record<string, unknown> = { tool: name };
-  for (const key of [
-    "vault",
-    "path",
-    "destinationPath",
-    "mode",
-    "doc_id",
-    "force",
-  ]) {
-    if (args[key] !== undefined) safe[key] = args[key];
-  }
-  if (typeof args.content === "string")
-    safe.contentLength = args.content.length;
-  console.log("mcp_tool_call", safe);
+  // Only a fixed tool label; paths, identities and arguments stay out of logs.
+  console.log("mcp_tool_call", { tool: name });
 }
+
+export type PublicationApi = Pick<PublicationService,
+  "prepare" | "publish" | "status" | "unpublish" | "trigger" | "setVisibility">;
 
 export type CreateObsidianMcpServerOptions = {
   client: GitHubObsidianClient;
   resourceMetadataUrl: string;
-  publication?: PublicationService;
+  publication?: PublicationApi;
 };
 
 export function createObsidianMcpServer(
@@ -107,7 +97,28 @@ export function createObsidianMcpServer(
     const denied = needed === "read" ? requireRead(extra) : requireWrite(extra);
     if (denied) return denied;
     const result = await fn();
-    return jsonToolResult(result);
+    console.log("mcp_tool_complete", {
+      tool: name,
+      ...client.context.diagnostics(),
+      ok: result.ok,
+      code: result.ok ? undefined : result.error,
+      mutationOutcome: result.ok
+        ? needed === "write" &&
+          (typeof result.commitSha === "string" ||
+            (typeof result.registration === "string" &&
+              typeof result.sourceCommit === "string"))
+          ? "succeeded"
+          : "not_attempted"
+        : result.mutationOutcome,
+      synchronization:
+        result.ok &&
+        typeof result.synchronization === "object" &&
+        result.synchronization !== null &&
+        "started" in result.synchronization
+          ? result.synchronization.started
+          : undefined,
+    });
+    return jsonToolResult({ ...result, requestId: client.context.requestId });
   };
 
   server.registerTool(
@@ -201,7 +212,7 @@ export function createObsidianMcpServer(
     {
       title: "Search Markdown notes",
       description:
-        "READ-ONLY. Search Markdown note filenames and bodies. Returns matched snippets and one-based line numbers. Supports Japanese queries. Optional folder, tags (all required), and inclusive Git commit date filters use a bounded scan. Continue with nextScanOffset when truncated. Optionally limit to one vault. Uses GitHub Code Search when available, otherwise a bounded tree scan (not unbounded full-repo download). Requires OAuth scope obsidian.read.",
+        "READ-ONLY. Search Markdown note filenames and bodies. Returns matched snippets and one-based line numbers. Supports Japanese queries. Optional folder, tags (all required), and inclusive Git commit date filters use a bounded scan. Continue with nextScanOffset and scanHead when truncated. Optionally limit to one vault. Uses GitHub Code Search when available, otherwise a bounded tree scan (not unbounded full-repo download). Requires OAuth scope obsidian.read.",
       inputSchema: z.object({
         query: z
           .string()
@@ -229,6 +240,13 @@ export function createObsidianMcpServer(
           .optional()
           .describe(
             "Inclusive Git commit timestamp upper bound (ISO 8601 with timezone)",
+          ),
+        scanHead: z
+          .string()
+          .regex(/^[a-f0-9]{40}$/)
+          .optional()
+          .describe(
+            "Commit SHA returned with the previous scan; preserve it when continuing",
           ),
         scanOffset: z
           .number()
@@ -295,12 +313,19 @@ export function createObsidianMcpServer(
     {
       title: "Find incoming links to a note",
       description:
-        "READ-ONLY. Find wikilinks and inline Markdown links (including embeds) to a note within its vault. Returns snippets and line numbers. Ignores fenced/inline code and ambiguous basename links. Scan at most 80 files; continue with nextScanOffset when truncated. Requires obsidian.read.",
+        "READ-ONLY. Find wikilinks and inline Markdown links (including embeds) to a note within its vault. Returns snippets and line numbers. Ignores fenced/inline code and ambiguous basename links. Scans within the request communication budget; continue with nextScanOffset when truncated. Requires obsidian.read.",
       inputSchema: z.object({
         vault: z.string(),
         path: z.string(),
         limit: z.number().int().min(1).max(50).optional(),
         scanOffset: z.number().int().min(0).optional(),
+        scanHead: z
+          .string()
+          .regex(/^[a-f0-9]{40}$/)
+          .optional()
+          .describe(
+            "Commit SHA returned with the previous scan; preserve it when continuing",
+          ),
       }),
       annotations: {
         readOnlyHint: true,
@@ -394,7 +419,7 @@ export function createObsidianMcpServer(
         content: z.string().describe("Full replacement Markdown content"),
         expectedSha: z
           .string()
-          .optional()
+          .min(1)
           .describe("SHA from read_note; required for safe concurrent edits"),
         commitMessage: z
           .string()
@@ -422,17 +447,15 @@ export function createObsidianMcpServer(
     {
       title: "Append to a Markdown note",
       description:
-        "WRITE. Append text to the end of an existing Markdown note. Re-reads and verifies SHA before committing to avoid conflicts. Pass expectedSha from read_note when available. Requires OAuth scope obsidian.write.",
+        "WRITE. Append text to the end of an existing Markdown note. Commits conditionally using the observed SHA. Requires expectedSha from the latest read_note. Requires OAuth scope obsidian.write.",
       inputSchema: z.object({
         vault: z.string().describe('Vault name, e.g. "main"'),
         path: z.string().describe("Existing note path ending in .md"),
         content: z.string().describe("Text to append to the end of the note"),
         expectedSha: z
           .string()
-          .optional()
-          .describe(
-            "SHA from read_note; recommended for safe concurrent edits",
-          ),
+          .min(1)
+          .describe("SHA from the latest read_note"),
         commitMessage: z
           .string()
           .optional()
@@ -473,7 +496,6 @@ export function createObsidianMcpServer(
         expectedSha: z
           .string()
           .min(1)
-          .optional()
           .describe("SHA from the latest read_note"),
         commitMessage: z
           .string()
@@ -510,7 +532,6 @@ export function createObsidianMcpServer(
         expectedSha: z
           .string()
           .min(1)
-          .optional()
           .describe("SHA from the latest read_note"),
         commitMessage: z
           .string()
@@ -546,7 +567,7 @@ export function createObsidianMcpServer(
       name: "prepare_publication",
       writing: false,
       description:
-        "READ-ONLY. Prepare publication without modifying the source. Shared notes are readable by every Access-authenticated @zuikaku.biz email. Return blockers and a signed plan; do not automatically publish non-shared references. Request approval for each listed private attachment before publish_note.",
+        "READ-ONLY. Prepare publication without modifying the source. Shared notes default to Access-authenticated @zuikaku.biz readers; public:true exposes them without login. Return blockers and a signed plan; do not automatically publish non-shared references. Request approval for each listed private attachment before publish_note.",
       schema: z.object({
         vault: z.string(),
         path: z.string(),
@@ -565,7 +586,7 @@ export function createObsidianMcpServer(
       name: "publish_note",
       writing: true,
       description:
-        "WRITE. Apply the exact confirmed publication plan in one source Git commit. Requires explicit publication approval and all private attachment approvals. Registration success is not production deployment success. Retry with the SAME planToken after an uncertain response.",
+        "WRITE. Apply the exact confirmed publication plan in one source Git commit, then automatically dispatch officeSystem sync.yml with force:false. Requires explicit publication approval and all private attachment approvals. Report registration and synchronization separately; dispatch acceptance is not production deployment success. Retry with the SAME planToken after an uncertain response; accepted or uncertain dispatches never repeat; replay may recover sync that was never attempted.",
       schema: z.object({
         planToken: z.string().min(1),
         confirm: z.literal(true),
@@ -604,7 +625,7 @@ export function createObsidianMcpServer(
       name: "unpublish_note",
       writing: true,
       description:
-        "WRITE. First call prepares a stop plan without mutation. After confirmation call with planToken and confirm:true. Preserve source outside shared folder and retire ID atomically. Stop on broken public incoming links. Previous production content remains until successful sync.",
+        "WRITE. First call prepares a stop plan without mutation. After confirmation call with planToken and confirm:true. Preserve source outside shared folder and retire ID atomically, then automatically dispatch officeSystem sync.yml with force:false. Stop on broken public incoming links. Previous production content remains until successful sync. Accepted or uncertain dispatches never repeat; replay may recover sync that was never attempted.",
       schema: z
         .object({
           vault: z.string().optional(),
@@ -633,6 +654,44 @@ export function createObsidianMcpServer(
         publication
           ? publication.unpublish(
               args as Parameters<PublicationService["unpublish"]>[0],
+            )
+          : unavailable(),
+    },
+    {
+      name: "set_publication_visibility",
+      writing: true,
+      description:
+        "WRITE. Set a registered document's visibility to public (anyone without login) or internal (Access-authenticated @zuikaku.biz). First call with vault, path, expectedSha and visibility prepares a read-only signed plan listing attachments and linked documents. After explicit approval of the audience and every listed attachment requiring approval, call with only planToken, confirm:true and approvedAttachments. Preserve document ID, URL and body. Apply atomically and automatically dispatch sync; report source change separately from deployment. Internalizing a document does not hide attachments referenced by other public documents. Retry the SAME planToken after an uncertain response; accepted or uncertain dispatches never repeat; replay may recover sync that was never attempted.",
+      schema: z
+        .strictObject({
+          vault: z.string().optional(),
+          path: z.string().optional(),
+          expectedSha: z.string().min(1).optional(),
+          visibility: z.enum(["public", "internal"]).optional(),
+          planToken: z.string().min(1).optional(),
+          confirm: z.literal(true).optional(),
+          approvedAttachments: z.array(z.string()).optional(),
+        })
+        .refine(
+          (a) =>
+            a.planToken
+              ? a.confirm === true &&
+                a.vault === undefined &&
+                a.path === undefined &&
+                a.expectedSha === undefined &&
+                a.visibility === undefined
+              : !!a.vault &&
+                !!a.path &&
+                !!a.expectedSha &&
+                !!a.visibility &&
+                a.confirm === undefined &&
+                a.approvedAttachments === undefined,
+          "Provide vault, path, expectedSha and visibility, or only planToken, confirm:true and optional approvedAttachments",
+        ),
+      execute: (args: unknown) =>
+        publication
+          ? publication.setVisibility(
+              args as Parameters<PublicationService["setVisibility"]>[0],
             )
           : unavailable(),
     },

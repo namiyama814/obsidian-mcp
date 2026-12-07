@@ -108,6 +108,92 @@ it("publishes note, binary attachment and compatible registry in one commit, pre
     sourceCommit: result.ok && result.sourceCommit,
   });
 });
+it("automatically dispatches after registration and never redispatches a replay", async () => {
+  setup();
+  const s = service(true);
+  const p = await prepared(s);
+  expect(fake.calls.some((c) => c.route.endsWith("/dispatches"))).toBe(false);
+  const result = await apply(s, p);
+  expect(result).toMatchObject({
+    ok: true,
+    registration: "原本登録成功",
+    sourceCommit: fake.refs.get("main"),
+    synchronization: { started: true, force: false, runId: 42 },
+  });
+  const dispatchIndex = fake.calls.findIndex((c) => c.route.endsWith("/dispatches"));
+  expect(dispatchIndex).toBeGreaterThan(fake.calls.findIndex((c) => c.method === "PATCH"));
+  expect(fake.calls[dispatchIndex]!.body).toEqual({ ref: "main", inputs: { force: false } });
+  expect(await apply(s, p)).toMatchObject({
+    ok: true,
+    replayed: true,
+    synchronization: { started: null, reason: "REPLAY_NOT_DISPATCHED" },
+  });
+  expect(fake.calls.filter((c) => c.route.endsWith("/dispatches"))).toHaveLength(1);
+});
+it.each(["missing", "denied", "unknown", "source-check-failed"])(
+  "preserves successful registration when automatic sync is %s",
+  async (failure) => {
+    setup();
+    const s = service(failure !== "missing");
+    const p = await prepared(s);
+    fake.dispatchDenied = failure === "denied";
+    const real = fake.fetch;
+    vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
+      if (failure === "unknown" && String(input).endsWith("/dispatches")) {
+        fake.calls.push({ route: "/actions/workflows/sync.yml/dispatches", method: "POST", body: undefined });
+        throw Error("lost response");
+      }
+      const response = await real(input, init);
+      if (failure === "source-check-failed" && init?.method === "PATCH")
+        fake.failAt = "GET /git/ref/heads/main";
+      return response;
+    });
+    const result = await apply(s, p);
+    expect(result).toMatchObject({
+      ok: true,
+      registration: "原本登録成功",
+      sourceCommit: fake.refs.get("main"),
+      synchronization: {
+        started: failure === "unknown" ? null : false,
+        reason: {
+          missing: "OFFICE_TOKEN_NOT_CONFIGURED",
+          denied: "PERMISSION_DENIED",
+          unknown: "DISPATCH_OUTCOME_UNKNOWN",
+          "source-check-failed": "GITHUB_ERROR",
+        }[failure],
+      },
+    });
+    fake.failAt = undefined;
+    const count = fake.calls.filter((c) => c.route.endsWith("/dispatches")).length;
+    expect(await apply(s, p)).toMatchObject({ ok: true, replayed: true });
+    expect(fake.calls.filter((c) => c.route.endsWith("/dispatches"))).toHaveLength(count);
+  },
+);
+it("automatically dispatches unpublication only after confirmation", async () => {
+  setup();
+  const s = service(true);
+  await apply(s);
+  fake.calls.length = 0;
+  const p = await s.unpublish({ ...args("社内共有/Private.md"), destinationPath: "Archive/Private.md" });
+  expect(p.ok && p.ready).toBe(true);
+  expect(fake.calls.some((c) => c.method !== "GET" && c.route !== "/graphql")).toBe(false);
+  const input = { planToken: String(p.ok && p.planToken), confirm: true };
+  expect(await s.unpublish(input)).toMatchObject({
+    ok: true,
+    registration: "原本の公開停止登録成功",
+    synchronization: { started: true, force: false },
+  });
+  expect(await s.unpublish(input)).toMatchObject({ ok: true, replayed: true });
+  expect(fake.calls.filter((c) => c.route.endsWith("/dispatches"))).toHaveLength(1);
+});
+it("does not dispatch when source registration fails", async () => {
+  setup();
+  const s = service(true);
+  const p = await prepared(s);
+  fake.failAt = "PATCH /git/refs/heads/main";
+  expect(await apply(s, p)).toMatchObject({ ok: false });
+  expect(fake.calls.some((c) => c.route.endsWith("/dispatches"))).toBe(false);
+});
 it("copies as a new document, preserving original and existing 21-character ID", async () => {
   const old = "AbCdEfGhIjKlMnOpQrStU";
   const s = setup({
@@ -705,4 +791,34 @@ it("still blocks a broken incoming link in the final batch of a large private va
   });
   expect(fake.refs.get("main")).toBe(head);
   expect(fake.calls.length).toBeLessThan(50);
+});
+
+it("recognizes GFM email autolinks without inventing source spans", () => {
+  const body = "お問い合わせ: info@example.test\n[mail](mailto:other@example.test)";
+  const refs = references(body);
+  expect(refs.map(r => r.target)).toEqual([
+    "mailto:info@example.test", "mailto:other@example.test",
+  ]);
+  expect(body.slice(refs[0]!.start, refs[0]!.end)).toBe("info@example.test");
+});
+
+it("scans private anchor markers while keeping publication HTML restrictions", async () => {
+  const privateContent = '<a id="営業先01"></a>\ninfo@example.test\n';
+  setup({ "main/Private.md": "# Proposal", "main/Research.md": privateContent });
+  expect(await prepared()).toMatchObject({ ready: true, issues: [] });
+  expect(() => references(privateContent)).toThrow("生HTML");
+  expect(() => references('<a href="Private.md">link</a>', { allowAnchorHtml: true })).toThrow("生HTML");
+  expect(() => references('<img src="Private.md">', { allowAnchorHtml: true })).toThrow("生HTML");
+});
+
+it("still detects incoming links after private anchor markers and email autolinks", async () => {
+  setup({
+    "main/Private.md": "# Proposal",
+    "main/Research.md": '<a id="営業先01"></a>\ninfo@example.test\n[proposal](Private.md)',
+  });
+  const plan = await prepared();
+  expect(plan.ready).toBe(false);
+  expect(plan.issues).toContainEqual(expect.objectContaining({
+    code: "BROKEN_INCOMING_LINK", path: "Research.md",
+  }));
 });

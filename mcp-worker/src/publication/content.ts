@@ -130,6 +130,29 @@ export function withId(content: string, id: string) {
   const bom = content.startsWith("\uFEFF") ? "\uFEFF" : "";
   return `${bom}---${newline}${fm.document.toString().replace(/\n/g, newline)}---${newline}${fm.body}`;
 }
+export type Visibility = "public" | "internal";
+export function visibility(content: string): Visibility {
+  const document = frontmatter(content).document;
+  const value = document?.get("public");
+  if (document?.has("public") && typeof value !== "boolean")
+    throw new PublicationError(
+      "INVALID_FRONTMATTER",
+      "publicは真偽値で指定してください。",
+    );
+  return value === true ? "public" : "internal";
+}
+export function withVisibility(content: string, value: Visibility) {
+  const fm = frontmatter(content);
+  if (!fm.match || !fm.document)
+    throw new PublicationError(
+      "MISSING_ID",
+      "登録済み文書のFrontmatterが必要です。",
+    );
+  fm.document.set("public", value === "public");
+  const newline = content.includes("\r\n") ? "\r\n" : "\n";
+  const bom = content.startsWith("\uFEFF") ? "\uFEFF" : "";
+  return `${bom}---${newline}${fm.document.toString().replace(/\n/g, newline)}---${newline}${fm.body}`;
+}
 export function registry(content?: string): Registry {
   if (content === undefined) return { version: 1, ids: {} };
   let value: Registry;
@@ -274,7 +297,10 @@ export async function loadNotes(
   return notes.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 }
 // Only AST text nodes are scanned for Wiki syntax; code/inlineCode are never visited.
-export function references(content: string): Reference[] {
+export function references(
+  content: string,
+  options: { allowAnchorHtml?: boolean } = {},
+): Reference[] {
   const fm = frontmatter(content);
   const tree = unified().use(remarkParse).use(remarkGfm).parse(fm.body);
   const refs: Reference[] = [];
@@ -298,8 +324,14 @@ export function references(content: string): Reference[] {
   collectUsage(tree as Node);
   const definitions = new Set<string>();
   const walk = (node: Node) => {
-    if (node.type === "html")
+    if (node.type === "html") {
+      // Private notes are scanned for incoming links, not published. An anchor
+      // marker has no outgoing URL; keep rejecting HTML that could hide one.
+      if (options.allowAnchorHtml &&
+          /^(?:<a\s+(?:id|name)\s*=\s*(?:"[^"<>]*"|'[^'<>]*')\s*>|<\/a\s*>)$/i.test(node.value ?? ""))
+        return;
       throw new PublicationError("UNSAFE_CONTENT", "生HTMLは公開できません。");
+    }
     if (["code", "inlineCode"].includes(node.type)) return;
     const start = (node.position?.start.offset ?? 0) + fm.offset;
     const end = (node.position?.end.offset ?? 0) + fm.offset;
@@ -322,7 +354,10 @@ export function references(content: string): Reference[] {
       const delimiter =
         node.type === "definition" ? raw.indexOf("]:") : raw.lastIndexOf("](");
       const from = delimiter < 0 ? 0 : delimiter + 2;
-      const at = raw.indexOf(node.url, from);
+      // GFM email autolinks synthesize mailto:; it is absent from the source.
+      const emailAutolink = node.type === "link" && delimiter < 0 &&
+        node.url === `mailto:${raw}`;
+      const at = emailAutolink ? 0 : raw.indexOf(node.url, from);
       if (at < from)
         throw new PublicationError(
           "UNSUPPORTED_REFERENCE",
@@ -333,7 +368,7 @@ export function references(content: string): Reference[] {
         wiki: false,
         image: node.type === "image",
         start: start + at,
-        end: start + at + node.url.length,
+        end: start + at + (emailAutolink ? raw.length : node.url.length),
       });
     }
     if (node.type === "text" && node.value) {

@@ -1,3 +1,8 @@
+import {
+  GitHubRequestContext,
+  GitHubTransportError,
+  githubRequest,
+} from "../github/transport.ts";
 import type { GitHubRepoConfig } from "../github/client.ts";
 import { createHash } from "node:crypto";
 
@@ -6,6 +11,7 @@ export class PublicationError extends Error {
     readonly code: string,
     message: string,
     readonly details?: { candidates?: string[] },
+    readonly transport?: GitHubTransportError,
   ) {
     super(message);
   }
@@ -49,114 +55,54 @@ function apiOperation(route: string): string {
 
 /** Each instance belongs to one MCP request. No cross-user caches or credentials. */
 export class PublicationRepository {
-  private calls = 0;
+  readonly context: GitHubRequestContext;
   private bytesRead = 0;
   private blobs = new Map<string, Promise<string>>();
-  constructor(readonly config: GitHubRepoConfig) {}
-  /** Bound the entire response consumption, not only the response headers. */
+  private snapshots = new Map<string, Snapshot>();
+  constructor(readonly config: GitHubRepoConfig) {
+    this.context = config.context ?? new GitHubRequestContext();
+  }
   private async request<T>(
     url: string | URL,
     init: RequestInit,
     operation: string,
     consume: (response: Response) => Promise<T>,
   ): Promise<T> {
-    const started = Date.now();
-    let signal: AbortSignal | undefined;
     try {
-      signal = AbortSignal.timeout(30000);
-      // workerd rejects redirect:"error" before sending any request.
-      // manual never forwards credentials; callers explicitly reject 3xx.
-      const response = await fetch(url, {
-        ...init,
-        signal,
-        redirect: "manual",
-      });
-      return await consume(response);
-    } catch (error) {
-      const timedOut =
-        signal?.aborted ||
-        (error instanceof Error && error.name === "TimeoutError");
-      const subrequestLimit =
-        error instanceof Error &&
-        /^Too many (subrequests|API requests)\b/.test(error.message);
-      const code =
-        error instanceof PublicationError
-          ? error.code
-          : subrequestLimit
-            ? "VERIFICATION_LIMIT"
-            : timedOut
-              ? "GITHUB_TIMEOUT"
-              : error instanceof SyntaxError
-                ? "GITHUB_INVALID_RESPONSE"
-                : "GITHUB_UNAVAILABLE";
-      // Raw exception messages can contain tokens, signed URLs or private data.
-      const errorName =
-        error instanceof PublicationError
-          ? "PublicationError"
-          : error instanceof TypeError
-            ? "TypeError"
-            : error instanceof SyntaxError
-              ? "SyntaxError"
-              : timedOut
-                ? "TimeoutError"
-                : "Error";
-      console.error("publication_github_request_failed", {
+      return await githubRequest(
+        this.context,
+        url,
+        init,
         operation,
-        method: init.method ?? "GET",
-        requestCount: this.calls,
-        errorName,
-        errorMessage: subrequestLimit
-          ? "worker_subrequest_limit"
-          : error instanceof TypeError &&
-              error.message.startsWith("Invalid redirect value")
-            ? "unsupported_redirect_mode"
-            : code,
-        requestDurationMs: Date.now() - started,
-      });
-      if (error instanceof PublicationError) throw error;
-      throw new PublicationError(
-        code,
-        subrequestLimit
-          ? "Workerの通信回数上限に達しました。検証を省略せず停止しました。"
-          : code === "GITHUB_TIMEOUT"
-            ? "GitHub APIがタイムアウトしました。変更結果は同じ確認トークンで確認してください。"
-            : code === "GITHUB_INVALID_RESPONSE"
-              ? "GitHub応答の形式を確認できません。"
-              : "GitHub応答を確認できません。",
+        consume,
+        operation === "git.blobs_batch" ||
+          operation === "git.objects_batch" ||
+          (init.method ?? "GET") === "GET",
       );
+    } catch (error) {
+      if (error instanceof PublicationError) throw error;
+      if (error instanceof GitHubTransportError)
+        throw new PublicationError(
+          error.code === "GITHUB_VALIDATION_FAILED" &&
+          init.method === "PATCH" &&
+          operation === "git.refs"
+            ? "CONFLICT"
+            : error.code,
+          error.message,
+          undefined,
+          error,
+        );
+      throw error;
     }
   }
-  private async checkResponse(response: Response, operation: string) {
-    if (response.ok) return;
-    const status = response.status;
-    // Do not log Location, response bodies, headers, or request URLs.
-    console.error("publication_github_http_failed", { operation, status });
-    try {
-      await response.body?.cancel();
-    } catch {
-      // Preserve the known HTTP status even if discarding the body fails.
-    }
-    throw new PublicationError(
-      status >= 300 && status < 400
-        ? "GITHUB_REDIRECT_REJECTED"
-        : status === 404
-          ? "NOT_FOUND"
-          : [401, 403].includes(status)
-            ? "PERMISSION_DENIED"
-            : status === 429
-              ? "GITHUB_RATE_LIMITED"
-              : [409, 422].includes(status)
-                ? "CONFLICT"
-                : "GITHUB_ERROR",
-      `GitHub APIに失敗しました (${status})。`,
-    );
+  private async checkResponse(response: Response, _operation: string) {
+    if (!response.ok)
+      throw new PublicationError(
+        "GITHUB_ERROR",
+        `GitHub APIに失敗しました (${response.status})。`,
+      );
   }
   async api<T>(route: string, method = "GET", body?: unknown): Promise<T> {
-    if (++this.calls > 800)
-      throw new PublicationError(
-        "VERIFICATION_LIMIT",
-        "Git履歴・参照の検証量が上限を超えました。変更していません。",
-      );
     if (route && (!route.startsWith("/") || route.startsWith("//")))
       throw new PublicationError("INVALID_PATH", "API route rejected");
     const operation = apiOperation(route);
@@ -182,7 +128,7 @@ export class PublicationRepository {
     );
   }
   async jobLog(jobId: number): Promise<string> {
-    if (!Number.isSafeInteger(jobId) || jobId <= 0 || ++this.calls > 800)
+    if (!Number.isSafeInteger(jobId) || jobId <= 0)
       throw new PublicationError(
         "VERIFICATION_LIMIT",
         "同期ログを取得できません。",
@@ -280,6 +226,8 @@ export class PublicationRepository {
   }
   async snapshot(head?: string): Promise<Snapshot> {
     head ??= await this.head();
+    const cached = this.snapshots.get(head);
+    if (cached) return cached;
     const commit = await this.api<{ tree: { sha: string } }>(
       `/git/commits/${head}`,
     );
@@ -291,12 +239,274 @@ export class PublicationRepository {
         "TREE_TRUNCATED",
         "不完全なGit treeでは安全に検証できません。",
       );
-    return {
+    const snapshot = {
       head,
       tree: commit.tree.sha,
       entries: new Map(tree.tree.map((e) => [e.path, e])),
     };
+    this.snapshots.set(head, snapshot);
+    return snapshot;
   }
+  /** Batch complete immutable historical trees. Git tree hashes prove no entries were omitted. */
+  async prefetchSnapshots(heads: string[]): Promise<void> {
+    const missing = [...new Set(heads)].filter(
+      (head) => !this.snapshots.has(head),
+    );
+    if (missing.length < 4) return;
+    type ObjectResult = {
+      __typename: string;
+      oid: string;
+      tree?: ObjectResult;
+      entries?: {
+        name: string;
+        oid: string;
+        mode: number;
+        type: string;
+        size: number;
+        object?: ObjectResult;
+      }[];
+    };
+    const objects = async (
+      ids: string[],
+      selection: string,
+    ): Promise<ObjectResult[]> => {
+      const results: ObjectResult[] = [];
+      for (let offset = 0; offset < ids.length; offset += 20) {
+        const batch = ids.slice(offset, offset + 20);
+        const variables: Record<string, string> = {
+          owner: this.config.owner,
+          name: this.config.repo,
+        };
+        batch.forEach((sha, i) => {
+          variables[`s${i}`] = sha;
+        });
+        const query = `query($owner:String!,$name:String!,${batch.map((_, i) => `$s${i}:GitObjectID!`).join(",")}) { repository(owner:$owner,name:$name) { ${batch.map((_, i) => `o${i}:object(oid:$s${i}) { __typename oid ${selection} }`).join("\n")} } }`;
+        const response = await this.request(
+          "https://api.github.com/graphql",
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${this.config.token}`,
+              "User-Agent": "obsidian-mcp-worker",
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({ query, variables }),
+          },
+          "git.objects_batch",
+          async (response) =>
+            response.json() as Promise<{
+              errors?: { type?: string }[];
+              data?: { repository?: Record<string, ObjectResult> };
+            }>,
+        );
+        if (response.errors?.length || !response.data?.repository)
+          throw new PublicationError(
+            response.errors?.some((e) => e.type === "RATE_LIMITED")
+              ? "GITHUB_RATE_LIMITED"
+              : "GITHUB_INVALID_RESPONSE",
+            "Git履歴の一括取得を確認できません。検証を省略せず停止しました。",
+          );
+        const verified: ObjectResult[] = [];
+        for (const [i, sha] of batch.entries()) {
+          const result = response.data.repository[`o${i}`];
+          if (!result || result.oid !== sha)
+            throw new PublicationError(
+              "GITHUB_INVALID_RESPONSE",
+              "GitオブジェクトのSHAが一致しません。",
+            );
+          verified.push(result);
+        }
+        results.push(...verified);
+      }
+      return results;
+    };
+    const treeFields = (depth: number): string =>
+      `__typename oid entries { name oid mode type size ${depth > 0 ? `object { ... on Tree { ${treeFields(depth - 1)} } }` : ""} }`;
+    const commits = await objects(
+      missing,
+      `... on Commit { tree { ${treeFields(2)} } }`,
+    );
+    const trees = new Map<string, Entry[]>();
+    const inlineTrees = new Map<string, ObjectResult>();
+    const collect = (tree: ObjectResult, depth = 0) => {
+      if (depth > 256)
+        throw new PublicationError(
+          "GITHUB_INVALID_RESPONSE",
+          "Git tree応答が深すぎます。",
+        );
+      if (tree.__typename !== "Tree" || !Array.isArray(tree.entries)) return;
+      inlineTrees.set(tree.oid, tree);
+      for (const entry of tree.entries)
+        if (entry.object?.__typename === "Tree") {
+          if (entry.object.oid !== entry.oid)
+            throw new PublicationError(
+              "GITHUB_INVALID_RESPONSE",
+              "子treeのSHAが一致しません。",
+            );
+          collect(entry.object, depth + 1);
+        }
+    };
+    for (const commit of commits) if (commit.tree) collect(commit.tree);
+    let pending: string[] = [];
+    for (const commit of commits) {
+      if (
+        commit.__typename !== "Commit" ||
+        !/^[a-f0-9]{40}$/.test(commit.tree?.oid ?? "")
+      )
+        throw new PublicationError(
+          "GITHUB_INVALID_RESPONSE",
+          "完全なcommitを確認できません。",
+        );
+      pending.push(commit.tree!.oid);
+    }
+    let total = 0;
+    while (pending.length) {
+      const ids = [...new Set(pending)].filter((sha) => !trees.has(sha));
+      if (!ids.length) break;
+      pending = [];
+      const supplied = ids
+        .filter((sha) => inlineTrees.has(sha))
+        .map((sha) => inlineTrees.get(sha)!);
+      const fetched = await objects(
+        ids.filter((sha) => !inlineTrees.has(sha)),
+        "... on Tree { entries { name oid mode type size } }",
+      );
+      for (const object of [...supplied, ...fetched]) {
+        if (object.__typename !== "Tree" || !Array.isArray(object.entries))
+          throw new PublicationError(
+            "GITHUB_INVALID_RESPONSE",
+            "完全なtreeを確認できません。",
+          );
+        const entries: Entry[] = [],
+          names = new Set<string>();
+        for (const entry of object.entries) {
+          if (
+            !entry.name ||
+            /[\0/]/.test(entry.name) ||
+            [".", ".."].includes(entry.name) ||
+            names.has(entry.name) ||
+            !/^[a-f0-9]{40}$/.test(entry.oid) ||
+            !["blob", "tree", "commit"].includes(entry.type) ||
+            !Number.isInteger(entry.mode) ||
+            !Number.isSafeInteger(entry.size) ||
+            entry.size < 0
+          )
+            throw new PublicationError(
+              "GITHUB_INVALID_RESPONSE",
+              "Git tree entryが不正です。",
+            );
+          names.add(entry.name);
+          const mode = entry.mode.toString(8).padStart(6, "0");
+          if (
+            (entry.type === "tree" && mode !== "040000") ||
+            (entry.type === "blob" &&
+              !["100644", "100755", "120000"].includes(mode)) ||
+            (entry.type === "commit" && mode !== "160000")
+          )
+            throw new PublicationError(
+              "GITHUB_INVALID_RESPONSE",
+              "Git tree modeが不正です。",
+            );
+          entries.push({
+            path: entry.name,
+            sha: entry.oid,
+            type: entry.type,
+            mode,
+            size: entry.size,
+          });
+        }
+        // Git orders directories as if their names end in '/'. Hash raw names and binary SHA bytes.
+        const ordered = [...entries].sort((a, b) =>
+          Buffer.compare(
+            Buffer.from(a.path + (a.type === "tree" ? "/" : "")),
+            Buffer.from(b.path + (b.type === "tree" ? "/" : "")),
+          ),
+        );
+        const raw = Buffer.concat(
+          ordered.map((e) =>
+            Buffer.concat([
+              Buffer.from(`${e.mode.replace(/^0+/, "")} ${e.path}\0`),
+              Buffer.from(e.sha, "hex"),
+            ]),
+          ),
+        );
+        const digest = createHash("sha1")
+          .update(`tree ${raw.length}\0`)
+          .update(raw)
+          .digest("hex");
+        if (digest !== object.oid)
+          throw new PublicationError(
+            "GITHUB_INVALID_RESPONSE",
+            "Git treeの内容・完全性を確認できません。",
+          );
+        total += entries.length;
+        if (total > 200000)
+          throw new PublicationError(
+            "VERIFICATION_LIMIT",
+            "Git履歴の展開量が検証上限を超えました。",
+          );
+        trees.set(object.oid, entries);
+        pending.push(
+          ...entries.filter((e) => e.type === "tree").map((e) => e.sha),
+        );
+      }
+    }
+    const snapshots: Snapshot[] = [];
+    let expanded = 0;
+    for (const commit of commits) {
+      const entries = new Map<string, Entry>();
+      const walk = (sha: string, prefix: string, depth: number) => {
+        if (depth > 256)
+          throw new PublicationError(
+            "VERIFICATION_LIMIT",
+            "Git treeが深すぎます。",
+          );
+        const children = trees.get(sha);
+        if (!children)
+          throw new PublicationError(
+            "GITHUB_INVALID_RESPONSE",
+            "Git treeが不完全です。",
+          );
+        for (const e of children) {
+          if (++expanded > 200000)
+            throw new PublicationError(
+              "VERIFICATION_LIMIT",
+              "履歴snapshotの合計展開量が上限を超えました。",
+            );
+          const path = prefix + e.path;
+          entries.set(path, { ...e, path });
+          if (e.type === "tree") walk(e.sha, path + "/", depth + 1);
+        }
+      };
+      walk(commit.tree!.oid, "", 0);
+      snapshots.push({ head: commit.oid, tree: commit.tree!.oid, entries });
+    }
+    // Install only after every tree has passed hash/completeness validation.
+    for (const snapshot of snapshots)
+      this.snapshots.set(snapshot.head, snapshot);
+  }
+  async prefetchHistoryText(
+    snapshots: Snapshot[],
+    vault: string,
+  ): Promise<void> {
+    const entries = new Map<string, Entry>();
+    for (const snapshot of snapshots)
+      for (const entry of snapshot.entries.values()) {
+        if (
+          entry.path === `${vault}/.docs-id-registry.json` ||
+          (entry.path.startsWith(`${vault}/社内共有/`) &&
+            entry.path.endsWith(".md") &&
+            !entry.path.split("/").some((p) => p.startsWith(".")))
+        ) {
+          // Validate original path/mode even when identical blob SHA is already cached.
+          this.regular(snapshot, entry.path);
+          entries.set(entry.sha, { ...entry, path: entry.sha });
+        }
+      }
+    const combined: Snapshot = { head: "", tree: "", entries };
+    await this.prefetchText(combined, [...entries.keys()]);
+  }
+
   regular(snapshot: Snapshot, path: string): Entry {
     const parts = path.split("/");
     for (let i = 1; i < parts.length; i++) {
@@ -343,13 +553,26 @@ export class PublicationRepository {
             "UNSAFE_FILE",
             "添付の形式または25MiB上限を確認できません。",
           );
+        const encoded = blob.content.replace(/\s/g, "");
+        const bytes = Buffer.from(encoded, "base64");
+        if (
+          bytes.length !== blob.size ||
+          createHash("sha1")
+            .update(`blob ${bytes.length}\0`)
+            .update(bytes)
+            .digest("hex") !== sha
+        )
+          throw new PublicationError(
+            "GITHUB_INVALID_RESPONSE",
+            "Git blobの内容・SHAを確認できません。",
+          );
         this.bytesRead += blob.size;
         if (this.bytesRead > 32 * 1024 * 1024)
           throw new PublicationError(
             "VERIFICATION_LIMIT",
             "一つの処理で読み込むGit blobの合計32MiB上限を超えました。",
           );
-        return blob.content.replace(/\s/g, "");
+        return encoded;
       });
       this.blobs.set(sha, pending);
     }
@@ -374,11 +597,6 @@ export class PublicationRepository {
     if (missing.size < 8) return;
     const entries = [...missing.values()];
     for (let start = 0; start < entries.length; start += 20) {
-      if (++this.calls > 800)
-        throw new PublicationError(
-          "VERIFICATION_LIMIT",
-          "Git参照の検証量が上限を超えました。",
-        );
       const batch = entries.slice(start, start + 20);
       const variables: Record<string, string> = {
         owner: this.config.owner,
@@ -415,12 +633,14 @@ export class PublicationRepository {
             text: string | null;
           };
           const result = (await response.json()) as {
-            errors?: unknown[];
+            errors?: { type?: string }[];
             data?: { repository?: Record<string, BlobResult | null> | null };
           };
           if (result.errors?.length || !result.data?.repository)
             throw new PublicationError(
-              "GITHUB_ERROR",
+              result.errors?.some((e) => e.type === "RATE_LIMITED")
+                ? "GITHUB_RATE_LIMITED"
+                : "GITHUB_ERROR",
               "GitHubの一括読み取りを確認できません。検証を省略せず停止しました。",
             );
           const verified: [string, string][] = [];
@@ -488,14 +708,18 @@ export class PublicationRepository {
       );
     return bytes.toString("utf8");
   }
-  async commits(head: string, path?: string): Promise<HistoryCommit[]> {
+  async commits(
+    head: string,
+    path?: string,
+    stop?: (commit: HistoryCommit) => boolean,
+  ): Promise<HistoryCommit[]> {
     const all: HistoryCommit[] = [];
     for (let page = 1; ; page++) {
       const batch = await this.api<HistoryCommit[]>(
         `/commits?sha=${head}&per_page=100&page=${page}${path ? `&path=${encodeURIComponent(path)}` : ""}`,
       );
       all.push(...batch);
-      if (batch.length < 100) return all;
+      if (batch.length < 100 || (stop && batch.some(stop))) return all;
     }
   }
   async atomic(
@@ -503,6 +727,9 @@ export class PublicationRepository {
     changes: Change[],
     marker: string,
   ): Promise<string> {
+    this.context.assertCapacity(
+      changes.filter((c) => c.content !== undefined).length + 12,
+    );
     if ((await this.head()) !== snapshot.head)
       throw new PublicationError(
         "CONFLICT",

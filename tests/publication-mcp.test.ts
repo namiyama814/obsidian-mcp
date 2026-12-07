@@ -18,6 +18,7 @@ it.each([
   "get_publication_status",
   "unpublish_note",
   "trigger_publication_sync",
+  "set_publication_visibility",
 ])("%s checks scopes and never logs confirmation tokens", async (name) => {
   const config = {
     owner: "dummy",
@@ -35,7 +36,9 @@ it.each([
           ? "status"
           : name === "unpublish_note"
             ? "unpublish"
-            : "trigger";
+            : name === "set_publication_visibility"
+              ? "setVisibility"
+              : "trigger";
   const call = vi.spyOn(publication, method).mockResolvedValue({ ok: true });
   const log = vi.spyOn(console, "log").mockImplementation(() => {});
   createObsidianMcpServer({
@@ -98,6 +101,49 @@ it("exposes object schemas and validates the two mutually exclusive stop phases"
     {},
     { planToken: "token" },
     { planToken: "token", confirm: true, path: "different.md" },
+  ])
+    expect(config.inputSchema.safeParse(args).success).toBe(false);
+});
+
+it("validates mutually exclusive visibility review and confirmation phases", () => {
+  createObsidianMcpServer({
+    client: new GitHubObsidianClient({
+      owner: "dummy",
+      repo: "private",
+      branch: "main",
+      token: "secret",
+    }),
+    resourceMetadataUrl: "https://dummy/metadata",
+  });
+  const [, config] = registerTool.mock.calls.find(
+    (c) => c[0] === "set_publication_visibility",
+  )!;
+  const plan = {
+    vault: "main",
+    path: "社内共有/A.md",
+    expectedSha: "sha",
+    visibility: "public",
+  };
+  expect(config.inputSchema.safeParse(plan).success).toBe(true);
+  expect(
+    config.inputSchema.safeParse({ ...plan, visibility: "internal" }).success,
+  ).toBe(true);
+  expect(
+    config.inputSchema.safeParse({
+      planToken: "token",
+      confirm: true,
+      approvedAttachments: ["社内共有/image.png"],
+    }).success,
+  ).toBe(true);
+  for (const args of [
+    {},
+    { ...plan, visibility: "private" },
+    { ...plan, confirm: true },
+    { planToken: "token" },
+    { planToken: "token", confirm: true, visibility: "public" },
+    { planToken: "token", confirm: true, path: "different" },
+    { ...plan, approvedAttachments: [] },
+    { ...plan, unexpected: true },
   ])
     expect(config.inputSchema.safeParse(args).success).toBe(false);
 });
